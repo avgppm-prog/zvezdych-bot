@@ -1,0 +1,35 @@
+[Unit]
+Description=Zvezdych - бот раздач (чат-дроп подарков)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zvezdych
+Group=zvezdych
+WorkingDirectory=/opt/zvezdych
+ExecStart=/opt/zvezdych/venv/bin/python -m zvezdych.main
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/zvezdych/data
+UMask=0027
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target
