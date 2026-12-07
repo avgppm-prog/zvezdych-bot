@@ -27,6 +27,38 @@ CREATE TABLE IF NOT EXISTS chat_drops (
 );
 CREATE INDEX IF NOT EXISTS chat_drops_day ON chat_drops(day, status);
 CREATE INDEX IF NOT EXISTS chat_drops_user ON chat_drops(user_id, id);
+CREATE TABLE IF NOT EXISTS giveaways (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at  INTEGER NOT NULL,
+    owner_id    INTEGER,                -- кто запустил: ему отчёт
+    link        TEXT NOT NULL,
+    post_key    TEXT NOT NULL,          -- канал/пост: повторная раздача по тому же посту пропускает получивших
+    title       TEXT,
+    chat_id     INTEGER,                -- группа обсуждения, где комментарии
+    gift_id     TEXT NOT NULL,
+    label       TEXT,
+    price       INTEGER NOT NULL,
+    target      INTEGER NOT NULL,       -- сколько людей наградить
+    mode        TEXT NOT NULL,          -- first | random
+    delay_min   INTEGER NOT NULL,
+    delay_max   INTEGER NOT NULL,
+    status      TEXT NOT NULL,          -- running | done | stopped | failed
+    error       TEXT,
+    finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS giveaway_users (
+    giveaway_id INTEGER NOT NULL,
+    pos         INTEGER NOT NULL,       -- очередь: первые/случайные
+    user_id     INTEGER NOT NULL,
+    username    TEXT,
+    name        TEXT,
+    msg_id      INTEGER,                -- его комментарий (по нему релеер находит человека)
+    status      TEXT NOT NULL,          -- wait | sending | sent | failed | unclear
+    error       TEXT,
+    sent_at     INTEGER,
+    PRIMARY KEY (giveaway_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """
 
 

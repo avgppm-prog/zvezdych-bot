@@ -225,6 +225,46 @@ class Gifter:
                 raise send_error(e) from e
         self.cache = None       # звёзды на релеере изменились
 
+    async def comments(self, peer, post_id: int, limit: int = 20000) -> dict:
+        """Кто писал в комментариях к посту канала: {"title", "chat_id", "users": [{user_id, username, name,
+        msg_id}]} - уникальные люди в порядке первого комментария. Боты, каналы, удалённые аккаунты и сам релеер
+        не попадают. Релеер должен видеть канал (для закрытого - быть подписан)."""
+        from telethon.tl.types import User
+
+        async with self.lock:
+            client = await self._ready()
+            if client is None:
+                raise ApiError("account", "Релеер не подключён (scripts/login.py)")
+            try:
+                entity = await client.get_entity(peer)
+            except Exception:  # noqa: BLE001 - закрытый канал не в кэше сессии: подтягиваем диалоги и пробуем снова
+                try:
+                    await client.get_dialogs(limit=300)
+                    entity = await client.get_entity(peer)
+                except Exception as e:  # noqa: BLE001
+                    log.info("giveaway channel: %s", type(e).__name__)
+                    raise ApiError("no_channel", "Релеер не видит этот канал. Для закрытого канала релеер "
+                                                 "должен быть на него подписан.")
+            users: dict[int, dict] = {}
+            chat_id = None
+            try:
+                async for m in client.iter_messages(entity, reply_to=post_id, limit=limit, reverse=True):
+                    chat_id = m.chat_id
+                    s = m.sender
+                    if not isinstance(s, User) or s.bot or s.deleted or s.is_self or s.id in users:
+                        continue
+                    users[s.id] = {"user_id": s.id, "username": s.username, "msg_id": m.id,
+                                   "name": " ".join(x for x in [s.first_name, s.last_name] if x) or None}
+            except Exception as e:  # noqa: BLE001
+                code = error_code(e)
+                if code.startswith("FLOOD"):
+                    raise ApiError("wait", f"Telegram просит подождать {getattr(e, 'seconds', '')} сек и "
+                                           "попробовать снова")
+                log.info("giveaway comments: %s", code)
+                raise ApiError("no_comments", "Не получилось прочитать комментарии: нет такого поста или у "
+                                              f"него выключены комментарии ({code})")
+        return {"title": getattr(entity, "title", "") or "", "chat_id": chat_id, "users": list(users.values())}
+
     async def close(self) -> None:
         if self.client is not None:
             try:

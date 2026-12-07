@@ -468,7 +468,7 @@ def test_admin_parsing(admin_mod):
 
 
 def test_admin_screens_and_prize_input(env, admin_mod):
-    adm = admin_mod.Admin(env.drops, lambda: [1])
+    adm = admin_mod.Admin(env.drops, None, lambda: [1])
     answers = []
 
     class M:
@@ -493,3 +493,64 @@ def test_admin_screens_and_prize_input(env, admin_mod):
     assert env.drops.cfg["cooldown"] == 1800
     assert adm.wait[1] == ("num", "day_budget") and "целое" in answers[-1]
     assert "🧸 15★ — 2.5%" in text and "ничего — 97.5%" in text and "не привязан" in text
+
+
+def test_admin_giveaway_flow(env, admin_mod, monkeypatch):
+    created = []
+
+    class G:
+        async def received(self, key):
+            return {1}
+
+        async def create(self, d, owner_id):
+            created.append((d, owner_id))
+            return 7
+
+        async def recent(self, n=5):
+            return []
+
+    class Gf:
+        async def comments(self, peer, post_id):
+            assert peer == "zvezd_chan" and post_id == 12
+            return {"title": "Звёздыч", "chat_id": -1009, "users": [
+                {"user_id": i, "username": None, "name": f"U{i}", "msg_id": i} for i in (1, 2, 3)]}
+
+        async def status(self, fresh=False):
+            return {"state": "ready", "stars": 20}
+
+    monkeypatch.setattr(admin_mod, "gifter", Gf())
+    adm = admin_mod.Admin(env.drops, G(), lambda: [1])
+    out = []
+
+    class Note:
+        async def edit_text(self, text, **kw):
+            out.append(text)
+
+    class M:
+        def __init__(self, text):
+            self.text, self.photo = text, None
+            self.from_user = SimpleNamespace(id=1, first_name="A", username="a")
+
+        async def answer(self, text, **kw):
+            out.append(text)
+            return Note()
+
+    class CQ:
+        def __init__(self, data):
+            self.data, self.from_user = data, SimpleNamespace(id=1, first_name="A", username="a")
+            self.message = M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        await adm.on_link(M("https://t.me/zvezd_chan/12"))
+        await adm.on_input(M("5"))                     # больше, чем есть новых - покажет предупреждение
+        await adm.on_ga_button(CQ("ga:mode"), "ga:mode")
+        await adm.on_ga_button(CQ("ga:go"), "ga:go")
+    run(go())
+    assert "Нашёл <b>3</b>" in out[1] and "из них 1 уже получали" in out[1]
+    assert any("получат все они" in t and "не хватает звёзд" in t for t in out)
+    d, owner = created[0]
+    assert owner == 1 and d["count"] == 5 and d["mode"] == "random" and d["gift"]["emoji"] == "🧸"
+    assert d["delay"] == (30, 60) and d["chat_id"] == -1009 and 1 not in adm.drafts

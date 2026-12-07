@@ -13,6 +13,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from . import drops as dr
+from . import giveaways as gw
 from .errors import ApiError
 from .gifter import gifter
 
@@ -104,10 +105,13 @@ def who(row: dict) -> str:
 
 
 class Admin:
-    def __init__(self, drops: dr.ChatDrops, owner_ids):
+    def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids):
         self.d = drops
+        self.g = giveaways
         self.owner_ids = owner_ids
-        self.wait: dict[int, tuple] = {}        # user_id -> чего ждём: ("num", key) / ("chance", gift_id) / ("photo",)
+        # user_id -> чего ждём: ("num", key) / ("chance", gift_id) / ("photo",) / ("ga_link",) / ("ga_count",)
+        self.wait: dict[int, tuple] = {}
+        self.drafts: dict[int, dict] = {}       # черновик раздачи владельца до «Начать»
 
     def owner(self, uid: int | None) -> bool:
         return uid is not None and uid in set(self.owner_ids())
@@ -150,6 +154,7 @@ class Admin:
             lines.append(f"ничего — {max(0.0, 100 - total):g}%")
         rows = [
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
+            [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
             [b("🧪 Тестовый пост", "test"), b("📊 Диагностика", "diag")],
@@ -179,30 +184,31 @@ class Admin:
         return text, kb([[b("✏️ Изменить шанс", f"pz:ch:{i}"), b("🗑 Удалить", f"pz:del:{i}")],
                          [b("← Назад", "pz")]])
 
-    async def screen_catalog(self, page: int):
-        have = {p["gift_id"] for p in self.d.cfg["prizes"]}
+    async def screen_catalog(self, page: int, pick: str = "pz:new", nav_to: str = "pz:add", back: str = "pz",
+                             exclude: set | None = None):
+        have = exclude if exclude is not None else {p["gift_id"] for p in self.d.cfg["prizes"]}
         items = [g for g in await self.d.catalog() if g["id"] not in have and g.get("remaining") != 0]
         if not items:
             return ("Не получилось загрузить подарки Telegram (или все уже добавлены). Попробуй позже.",
-                    kb([[b("← Назад", "pz")]]))
+                    kb([[b("← Назад", back)]]))
         pages = (len(items) + PAGE - 1) // PAGE
         page = max(0, min(page, pages - 1))
         chunk = items[page * PAGE:(page + 1) * PAGE]
         rows, row = [], []
         for g in chunk:
             mark = "🔸" if g.get("limited") else ""
-            row.append(b(f"{g['emoji']} {g['price']}★{mark}", f"pz:new:{g['id']}"))
+            row.append(b(f"{g['emoji']} {g['price']}★{mark}", f"{pick}:{g['id']}"))
             if len(row) == 3:
                 rows.append(row)
                 row = []
         rows.append(row)
         nav = []
         if page > 0:
-            nav.append(b("◀️", f"pz:add:{page - 1}"))
+            nav.append(b("◀️", f"{nav_to}:{page - 1}"))
         if page < pages - 1:
-            nav.append(b("▶️", f"pz:add:{page + 1}"))
+            nav.append(b("▶️", f"{nav_to}:{page + 1}"))
         rows.append(nav)
-        rows.append([b("← Назад", "pz")])
+        rows.append([b("← Назад", back)])
         text = (f"➕ <b>Выбери подарок</b> (стр. {page + 1}/{pages})\n\nЦена — сколько звёзд потратит релеер. "
                 "🔸 — лимитированный, может закончиться.")
         return text, kb(rows)
@@ -265,6 +271,153 @@ class Admin:
                           "@BotFather), а чат — привязан командой /bind."]
         return "\n".join(lines), kb([[b("🔄 Обновить", "diag")], [b("← Назад", "m")]])
 
+    # ---------- раздача по комментариям ----------
+
+    async def screen_giveaways(self):
+        lines = ["🎉 <b>Раздача по комментариям</b>", "",
+                 "Пришли мне ссылку на пост канала (например <code>https://t.me/channel/123</code>) — релеер "
+                 "соберёт тех, кто писал в комментариях, и подарит подарки нужному числу людей: каждому не больше "
+                 "одного, с паузами между подарками.", ""]
+        rows = []
+        items = await self.g.recent(5)
+        icons = {"running": "▶️", "done": "✅", "stopped": "⛔", "failed": "⚠️"}
+        for r in items:
+            p = r["progress"]
+            line = (f"{icons.get(r['status'], '')} #{r['id']} {when(r['created_at'])} · {p.get('sent', 0)}/{r['target']} "
+                    f"{esc(r['label'])} · <a href=\"{esc(r['link'])}\">пост</a>")
+            if r["status"] == "running":
+                left = sum(v for k, v in p.items() if k == "wait")
+                line += f" · в очереди {left}"
+                rows.append([b(f"⛔ Остановить #{r['id']}", f"ga:stop:{r['id']}")])
+            if r.get("error"):
+                line += f"\n    <i>{esc(r['error'])}</i>"
+            lines.append(line)
+        if not items:
+            lines.append("Раздач ещё не было.")
+        rows += [[b("➕ Новая раздача", "ga:new")], [b("🔄 Обновить", "ga"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def default_gift(self) -> dict | None:
+        cat = [g for g in await self.d.catalog() if g.get("remaining") != 0]
+        teddy = [g for g in cat if g["emoji"] == "🧸"]
+        pool = teddy or cat
+        return min(pool, key=lambda g: g["price"]) if pool else None
+
+    async def screen_draft(self, uid: int):
+        d = self.drafts.get(uid)
+        if not d:
+            return await self.screen_giveaways()
+        delay = gw.DELAYS[d["delay_i"]]
+        g = d["gift"]
+        cost = d["count"] * g["price"] if g else 0
+        acc = await gifter.status()
+        stars = acc.get("stars")
+        lines = ["🎉 <b>Новая раздача</b>", "",
+                 f"Пост: <a href=\"{esc(d['link'])}\">{esc(d['title'] or d['link'])}</a>",
+                 f"Людей в комментариях: <b>{len(d['users'])}</b>" + (f" (уже получали за этот пост: {d['done']})"
+                                                                     if d["done"] else ""),
+                 f"Наградить: <b>{d['count']}</b> — " + ("первых по комментариям" if d["mode"] == "first"
+                                                          else "случайных"),
+                 f"Подарок: {esc(g['emoji'] + ' ' + str(g['price']) + '★') if g else '—'}",
+                 f"Пауза между подарками: {delay[0]}–{delay[1]} сек",
+                 f"Итого: <b>{cost}★</b>" + (f", на релеере {stars}★" if stars is not None else "")
+                 + f", займёт {gw.duration(d['count'], delay)}"]
+        free = len(d["users"]) - d["done"]
+        if d["count"] > free:
+            lines.append(f"⚠️ Новых людей в комментариях только {free} — получат все они.")
+        if stars is not None and cost > stars:
+            lines.append("⚠️ На релеере не хватает звёзд — раздача остановится, когда они кончатся.")
+        if acc.get("state") != "ready":
+            lines.append("⚠️ Релеер не подключён — запусти scripts/login.py на сервере.")
+        rows = [[b(f"👥 Сколько: {d['count']}", "ga:count"),
+                 b("🎯 Первые" if d["mode"] == "first" else "🎲 Случайные", "ga:mode")],
+                [b("🎁 Сменить подарок", "ga:gifts:0"), b(f"⏱ {delay[0]}–{delay[1]} сек", "ga:delay")],
+                [b("✅ Начать", "ga:go"), b("✖️ Отмена", "ga:cancel")]]
+        return "\n".join(lines), kb(rows)
+
+    async def on_link(self, message: Message) -> None:
+        """Владелец прислал ссылку на пост - собираем комментаторов и показываем черновик раздачи."""
+        uid = message.from_user.id
+        link = gw.parse_link(message.text or "")
+        if not link:
+            await message.answer("Это не похоже на ссылку на пост. Нужна вида https://t.me/channel/123")
+            return
+        self.wait.pop(uid, None)
+        note = await message.answer("⏳ Собираю комментарии к посту…")
+        try:
+            got = await gifter.comments(link["peer"], link["post_id"])
+        except ApiError as e:
+            await note.edit_text(f"⚠️ {e.message}")
+            return
+        if not got["users"]:
+            await note.edit_text("В комментариях к этому посту пока никого нет (боты и каналы не считаются).")
+            return
+        done = len(await self.g.received(link["key"]) & {u["user_id"] for u in got["users"]})
+        self.drafts[uid] = {"link": link["link"], "key": link["key"], "title": got["title"], "chat_id": got["chat_id"],
+                            "users": got["users"], "done": done, "count": len(got["users"]) - done, "mode": "first",
+                            "delay_i": gw.DEFAULT_DELAY, "gift": await self.default_gift()}
+        self.wait[uid] = ("ga_count",)
+        await note.edit_text(f"Нашёл <b>{len(got['users'])}</b> человек в комментариях"
+                             + (f", из них {done} уже получали за этот пост" if done else "")
+                             + ".\n\nСколько человек наградить? Напиши число — или настрой ниже.", parse_mode="HTML")
+        text, markup = await self.screen_draft(uid)
+        await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+
+    async def on_ga_button(self, cq: CallbackQuery, data: str):
+        """Кнопки раздачи. Возвращает экран или None (уже ответили)."""
+        uid = cq.from_user.id
+        d = self.drafts.get(uid)
+        if data == "ga":
+            return await self.screen_giveaways()
+        if data == "ga:new":
+            self.wait[uid] = ("ga_link",)
+            await cq.message.answer("Пришли ссылку на пост канала, к комментариям которого делаем раздачу. "
+                                    "/cancel — отмена.")
+            return None
+        if data.startswith("ga:stop:"):
+            ok = await self.g.stop(int(data[8:]))
+            await cq.answer("Останавливаю — текущий подарок дойдёт, следующих не будет" if ok else "Уже не идёт",
+                            show_alert=True)
+            return await self.screen_giveaways()
+        if d is None:
+            await cq.answer("Черновик раздачи устарел — пришли ссылку на пост заново", show_alert=True)
+            return await self.screen_giveaways()
+        if data == "ga:d":
+            return await self.screen_draft(uid)
+        if data == "ga:mode":
+            d["mode"] = "random" if d["mode"] == "first" else "first"
+        elif data == "ga:delay":
+            d["delay_i"] = (d["delay_i"] + 1) % len(gw.DELAYS)
+        elif data == "ga:count":
+            self.wait[uid] = ("ga_count",)
+            await cq.message.answer(f"Сколько человек наградить? (в комментариях {len(d['users'])})")
+            return None
+        elif data.startswith("ga:gifts:"):
+            return await self.screen_catalog(int(data[9:]), pick="ga:gift", nav_to="ga:gifts", back="ga:d",
+                                             exclude=set())
+        elif data.startswith("ga:gift:"):
+            gid = data[8:]
+            g = next((x for x in await self.d.catalog() if x["id"] == gid), None)
+            if g:
+                d["gift"] = g
+        elif data == "ga:cancel":
+            self.drafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            return await self.screen_giveaways()
+        elif data == "ga:go":
+            if not d.get("gift"):
+                await cq.answer("Выбери подарок", show_alert=True)
+                return None
+            if (await gifter.status()).get("state") != "ready":
+                await cq.answer("Релеер не подключён — запусти scripts/login.py на сервере", show_alert=True)
+                return None
+            gid = await self.g.create({**d, "delay": gw.DELAYS[d["delay_i"]]}, uid)
+            self.drafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            await cq.answer(f"🎉 Раздача #{gid} началась! Отчёт пришлю, когда закончится.", show_alert=True)
+            return await self.screen_giveaways()
+        return await self.screen_draft(uid)
+
     # ---------- кнопки ----------
 
     async def show(self, cq: CallbackQuery, screen) -> None:
@@ -284,6 +437,17 @@ class Admin:
         data = cq.data or ""
         uid = cq.from_user.id
         note = None
+        if data == "ga" or data.startswith("ga:"):
+            screen = await self.on_ga_button(cq, data)
+            if screen is None:
+                await cq.answer()
+                return
+            await self.show(cq, screen)
+            try:
+                await cq.answer()
+            except Exception:  # noqa: BLE001 - уже ответили всплывающим окном
+                pass
+            return
         if data in ("m", "r"):
             if data == "r":
                 await gifter.status(fresh=True)
@@ -392,7 +556,20 @@ class Admin:
         if not what:
             return
         try:
-            if what[0] == "photo":
+            if what[0] == "ga_link":
+                await self.on_link(message)
+                return
+            if what[0] == "ga_count":
+                raw = (message.text or "").strip()
+                if not raw.isdigit() or not 1 <= int(raw) <= gw.MAX_TARGET:
+                    raise ApiError("invalid", f"Нужно число от 1 до {gw.MAX_TARGET}")
+                if uid not in self.drafts:
+                    self.wait.pop(uid, None)
+                    return
+                self.drafts[uid]["count"] = int(raw)
+                self.wait.pop(uid, None)
+                text, markup = await self.screen_draft(uid)
+            elif what[0] == "photo":
                 if not message.photo:
                     await message.answer("Нужна именно фотография (не файлом). /cancel — отмена.")
                     return
@@ -458,9 +635,16 @@ class Admin:
         @r.message(Command("cancel"), private, is_owner)
         async def cancel(message: Message) -> None:
             self.wait.pop(message.from_user.id, None)
+            self.drafts.pop(message.from_user.id, None)
             text, markup = await self.screen_main()
             await message.answer("Отменил.")
             await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+
+        # ссылка на пост - новая раздача (но не когда бот ждёт другое значение, например ссылку для кнопки)
+        @r.message(private, is_owner, lambda m: gw.parse_link(m.text or "") is not None
+                   and self.wait.get(m.from_user.id, ("ga_link",))[0] in ("ga_link", "ga_count"))
+        async def link(message: Message) -> None:
+            await self.on_link(message)
 
         @r.message(private, is_owner, lambda m: m.from_user.id in self.wait
                    and not (m.text or "").startswith("/"))
