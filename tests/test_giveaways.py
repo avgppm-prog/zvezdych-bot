@@ -202,3 +202,41 @@ def test_unclear_not_retried_and_restart_resumes(env):
 def test_duration_text():
     assert gw.duration(1, (30, 60)) == "~3 сек"
     assert gw.duration(50, (30, 60)) == "~39 мин"
+
+
+def test_has_photo():
+    from zvezdych.gifter import has_photo
+    doc = lambda mime: SimpleNamespace(mime_type=mime)
+    assert has_photo(SimpleNamespace(photo=object(), document=None))
+    assert has_photo(SimpleNamespace(photo=None, document=doc("image/png"), sticker=None))
+    assert not has_photo(SimpleNamespace(photo=None, document=doc("image/webp"), sticker=object()))   # стикер
+    assert not has_photo(SimpleNamespace(photo=None, document=doc("video/mp4"), sticker=None))
+    assert not has_photo(SimpleNamespace(photo=None, document=None))
+
+
+def test_photo_only(env):
+    d = draft([1, 2, 3, 4, 5], 2)
+    # фото прислали 4 (раньше всех), 2 и 5; у 2 фото - во втором комментарии
+    for uid, order in ((4, 0), (2, 1), (5, 2)):
+        u = d["users"][uid - 1]
+        u.update(photo=True, photo_order=order, photo_msg_id=900 + uid)
+    d["photo_only"] = True
+    seen = []
+    orig = env.g.buy_gift
+
+    async def buy(gift_id, user_id, username, **kw):
+        seen.append(kw["msg_id"])
+        await orig(gift_id, user_id, username, **kw)
+    env.g.buy_gift = buy
+
+    async def go():
+        return await finish(env.ga, await env.ga.create(d, owner_id=42))
+    run(go())
+    assert env.g.sent == [4, 2] and seen == [904, 902]      # первые по фото, через комментарий с фото
+
+
+def test_photo_only_nobody(env):
+    d = draft([1, 2], 2)
+    d["photo_only"] = True
+    with pytest.raises(ApiError):
+        run(env.ga.create(d, owner_id=42))

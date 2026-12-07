@@ -312,25 +312,29 @@ class Admin:
         cost = d["count"] * g["price"] if g else 0
         acc = await gifter.status()
         stars = acc.get("stars")
+        with_photo = sum(1 for u in d["users"] if u.get("photo"))
         lines = ["🎉 <b>Новая раздача</b>", "",
                  f"Пост: <a href=\"{esc(d['link'])}\">{esc(d['title'] or d['link'])}</a>",
-                 f"Людей в комментариях: <b>{len(d['users'])}</b>" + (f" (уже получали за этот пост: {d['done']})"
-                                                                     if d["done"] else ""),
+                 f"Людей в комментариях: <b>{len(d['users'])}</b>, из них с фото: <b>{with_photo}</b>"
+                 + (f" (уже получали за этот пост: {d['done']})" if d["done"] else ""),
+                 "Кто участвует: " + ("📷 только приславшие фото" if d.get("photo_only") else "все комментаторы"),
                  f"Наградить: <b>{d['count']}</b> — " + ("первых по комментариям" if d["mode"] == "first"
                                                           else "случайных"),
                  f"Подарок: {esc(g['emoji'] + ' ' + str(g['price']) + '★') if g else '—'}",
                  f"Пауза между подарками: {delay[0]}–{delay[1]} сек",
                  f"Итого: <b>{cost}★</b>" + (f", на релеере {stars}★" if stars is not None else "")
                  + f", займёт {gw.duration(d['count'], delay)}"]
-        free = len(d["users"]) - d["done"]
+        free = sum(1 for u in d["users"] if u["user_id"] not in d["got"]
+                   and (u.get("photo") or not d.get("photo_only")))
         if d["count"] > free:
-            lines.append(f"⚠️ Новых людей в комментариях только {free} — получат все они.")
+            lines.append(f"⚠️ Подходящих людей только {free} — получат все они.")
         if stars is not None and cost > stars:
             lines.append("⚠️ На релеере не хватает звёзд — раздача остановится, когда они кончатся.")
         if acc.get("state") != "ready":
             lines.append("⚠️ Релеер не подключён — запусти scripts/login.py на сервере.")
         rows = [[b(f"👥 Сколько: {d['count']}", "ga:count"),
                  b("🎯 Первые" if d["mode"] == "first" else "🎲 Случайные", "ga:mode")],
+                [b(("✅" if d.get("photo_only") else "▫️") + " 📷 Только с фото", "ga:photo")],
                 [b("🎁 Сменить подарок", "ga:gifts:0"), b(f"⏱ {delay[0]}–{delay[1]} сек", "ga:delay")],
                 [b("✅ Начать", "ga:go"), b("✖️ Отмена", "ga:cancel")]]
         return "\n".join(lines), kb(rows)
@@ -352,12 +356,15 @@ class Admin:
         if not got["users"]:
             await note.edit_text("В комментариях к этому посту пока никого нет (боты и каналы не считаются).")
             return
-        done = len(await self.g.received(link["key"]) & {u["user_id"] for u in got["users"]})
+        got_ids = await self.g.received(link["key"]) & {u["user_id"] for u in got["users"]}
+        done = len(got_ids)
         self.drafts[uid] = {"link": link["link"], "key": link["key"], "title": got["title"], "chat_id": got["chat_id"],
-                            "users": got["users"], "done": done, "count": len(got["users"]) - done, "mode": "first",
+                            "users": got["users"], "done": done, "got": got_ids, "photo_only": False,
+                            "count": len(got["users"]) - done, "mode": "first",
                             "delay_i": gw.DEFAULT_DELAY, "gift": await self.default_gift()}
         self.wait[uid] = ("ga_count",)
-        await note.edit_text(f"Нашёл <b>{len(got['users'])}</b> человек в комментариях"
+        photo_n = sum(1 for u in got["users"] if u.get("photo"))
+        await note.edit_text(f"Нашёл <b>{len(got['users'])}</b> человек в комментариях (с фото — {photo_n})"
                              + (f", из них {done} уже получали за этот пост" if done else "")
                              + ".\n\nСколько человек наградить? Напиши число — или настрой ниже.", parse_mode="HTML")
         text, markup = await self.screen_draft(uid)
@@ -384,7 +391,9 @@ class Admin:
             return await self.screen_giveaways()
         if data == "ga:d":
             return await self.screen_draft(uid)
-        if data == "ga:mode":
+        if data == "ga:photo":
+            d["photo_only"] = not d.get("photo_only")
+        elif data == "ga:mode":
             d["mode"] = "random" if d["mode"] == "first" else "first"
         elif data == "ga:delay":
             d["delay_i"] = (d["delay_i"] + 1) % len(gw.DELAYS)

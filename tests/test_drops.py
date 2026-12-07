@@ -547,10 +547,12 @@ def test_admin_giveaway_flow(env, admin_mod, monkeypatch):
         await adm.on_link(M("https://t.me/zvezd_chan/12"))
         await adm.on_input(M("5"))                     # больше, чем есть новых - покажет предупреждение
         await adm.on_ga_button(CQ("ga:mode"), "ga:mode")
+        await adm.on_ga_button(CQ("ga:photo"), "ga:photo")
         await adm.on_ga_button(CQ("ga:go"), "ga:go")
     run(go())
     assert "Нашёл <b>3</b>" in out[1] and "из них 1 уже получали" in out[1]
     assert any("получат все они" in t and "не хватает звёзд" in t for t in out)
     d, owner = created[0]
     assert owner == 1 and d["count"] == 5 and d["mode"] == "random" and d["gift"]["emoji"] == "🧸"
+    assert d["photo_only"] is True
     assert d["delay"] == (30, 60) and d["chat_id"] == -1009 and 1 not in adm.drafts

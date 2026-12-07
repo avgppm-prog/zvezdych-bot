@@ -81,6 +81,14 @@ def send_error(e: Exception) -> SendError:
     return SendError("other", "Telegram: " + code)
 
 
+def has_photo(m) -> bool:
+    """В комментарии есть картинка: фото или изображение файлом (стикеры не считаются)."""
+    if getattr(m, "photo", None):
+        return True
+    doc = getattr(m, "document", None)
+    return bool(doc and str(getattr(doc, "mime_type", "") or "").startswith("image/") and not getattr(m, "sticker", None))
+
+
 class Gifter:
     def __init__(self):
         self.lock = asyncio.Lock()
@@ -247,14 +255,21 @@ class Gifter:
                                                  "должен быть на него подписан.")
             users: dict[int, dict] = {}
             chat_id = None
+            photos = 0                  # порядок первых комментариев с фото (для «первых» среди «только с фото»)
             try:
                 async for m in client.iter_messages(entity, reply_to=post_id, limit=limit, reverse=True):
                     chat_id = m.chat_id
                     s = m.sender
-                    if not isinstance(s, User) or s.bot or s.deleted or s.is_self or s.id in users:
+                    if not isinstance(s, User) or s.bot or s.deleted or s.is_self:
                         continue
-                    users[s.id] = {"user_id": s.id, "username": s.username, "msg_id": m.id,
-                                   "name": " ".join(x for x in [s.first_name, s.last_name] if x) or None}
+                    pic = has_photo(m)
+                    u = users.get(s.id)
+                    if u is None:
+                        u = users[s.id] = {"user_id": s.id, "username": s.username, "msg_id": m.id, "photo": False,
+                                           "name": " ".join(x for x in [s.first_name, s.last_name] if x) or None}
+                    if pic and not u["photo"]:
+                        u.update(photo=True, photo_order=photos, photo_msg_id=m.id)
+                        photos += 1
             except Exception as e:  # noqa: BLE001
                 code = error_code(e)
                 if code.startswith("FLOOD"):

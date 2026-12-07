@@ -6,6 +6,7 @@
   «неясные» отправки (Telegram не ответил) не повторяются.
 - С задержкой: между подарками случайная пауза (например, 30-60 сек), на «подождите» от Telegram - ждём сколько
   сказано. Так релеер не ловит ограничения и сессия не слетает.
+- Можно раздавать только тем, кто прислал в комментарии фото.
 - Кто не принимает подарки или не нашёлся - пропускается, подарок уходит следующему в очереди, пока не
   наберётся нужное число.
 """
@@ -87,8 +88,14 @@ class Giveaways:
             raise ApiError("invalid", f"Сколько человек наградить - от 1 до {MAX_TARGET}")
         done = await self.received(d["key"])
         users = [u for u in d["users"] if u["user_id"] not in done]
+        if d.get("photo_only"):
+            # только те, у кого в комментарии есть фото; «первые» - по первому комментарию с фото,
+            # подарок ищем через этот комментарий
+            users = sorted((dict(u, msg_id=u.get("photo_msg_id") or u.get("msg_id")) for u in users if u.get("photo")),
+                           key=lambda u: u.get("photo_order", 0))
         if not users:
-            raise ApiError("empty", "В комментариях нет никого, кто ещё не получил подарок за этот пост")
+            raise ApiError("empty", "В комментариях нет никого, кто ещё не получил подарок за этот пост"
+                           + (" и прислал фото" if d.get("photo_only") else ""))
         if d["mode"] == "random":
             users = list(users)
             rng.shuffle(users)
