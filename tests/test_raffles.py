@@ -162,12 +162,10 @@ def test_publish_join_and_subscription(env):
         return r, a, b, c, d, await env.r.get(r["id"])
     r, a, b, c, d, r2 = run(go())
     chat, text, kw = env.bot.sent[0]
-    assert chat == -1001 and "<b>Розыгрыш</b>" in text and "Победителей: <b>2</b>" in text and "🧸 15★" in text
-    assert f"<code>{r['commit_hash']}</code>" in text and rf.sha(r["seed"]) == r["commit_hash"]
-    assert r["seed"] not in text
+    assert chat == -1001 and text == "<b>Розыгрыш</b> мишек!"           # только текст владельца
+    assert rf.sha(r["seed"]) == r["commit_hash"]
     kb = kw["reply_markup"]["inline_keyboard"]
-    assert kb[0][0] == {"text": "🎉 Участвовать (0)", "callback_data": f"rj:{r['id']}"}
-    assert kb[1][0]["url"] == "https://t.me/sponsor"
+    assert kb == [[{"text": "🎉 Участвовать (0)", "callback_data": f"rj:{r['id']}"}]]       # одна кнопка
     assert "@sponsor" in a and b.startswith("🎉") and "уже участвуешь" in c and "Боты" in d
     assert r2["members_n"] == 1 and env.bot.markups[-1]["inline_keyboard"][0][0]["text"] == "🎉 Участвовать (1)"
 
@@ -185,8 +183,9 @@ def test_draw_is_verifiable_and_results_appended(env):
     assert final.startswith(r["post_html"])                 # исходный пост не тронут, итоги - внизу
     assert "🏁 <b>Итоги</b> · участников: 10" in final and "🥇" in final and "🥉" in final
     assert len(env.bot.sent) == 1                           # отдельных сообщений нет
+    assert final.endswith(f'\n\n<i><a href="{r2["check_url"]}">Проверить результаты</a></i>')
     kb = env.bot.markups[-1]["inline_keyboard"]
-    assert kb[0][0]["text"] == "🎉 Участвовать (10)" and kb[1][0]["url"] == r2["check_url"]
+    assert kb == [[{"text": "🎉 Участвовать (10)", "callback_data": f"rj:{r['id']}"}]]
     title, content = env.pages[0]
     page = json.dumps(content, ensure_ascii=False)
     assert r["seed"] in page and r["commit_hash"] in page and rf.list_hash(list(range(1, 11))) in page
@@ -242,8 +241,7 @@ def test_funds_then_redeliver(env):
 def test_nft_prizes_by_place(env):
     async def go():
         r = await joined(env, 5, prize_kind="nft", items=NFTS, winners=99)
-        assert r["winners"] == 2 and "Plush Pepe #12" in r["post_html"] and "https://t.me/nft/DurovsCap-7" in \
-            r["post_html"]
+        assert r["winners"] == 2 and r["post_html"] == "<b>Розыгрыш</b> мишек!"
         with pytest.raises(ApiError):                                   # тот же НФТ во второй розыгрыш - нельзя
             await env.r.publish(draft(prize_kind="nft", items=NFTS[:1]), 1)
         order = expected_order(r["seed"], list(range(1, 6)))
@@ -351,11 +349,11 @@ def test_custom_prize_same_for_all(env):
         await settle(env)
         return r, await env.r.get(r["id"])
     r, r2 = run(go())
-    assert "🎁 Приз: 100 ⭐ на баланс каждому" in r["post_html"] and r["winners"] == 2
+    assert r["post_html"] == "<b>Розыгрыш</b> мишек!" and r["winners"] == 2
     assert not env.g.sent and not env.ga.tasks                       # бот ничего не выдаёт сам
     order = expected_order(r["seed"], list(range(1, 7)))[:2]
     final = env.bot.edits[-1]
-    assert r2["status"] == "done" and "Организатор свяжется" in final and final.count("100 ⭐ на баланс") == 3
+    assert r2["status"] == "done" and "Организатор свяжется" in final and final.count("100 ⭐ на баланс") == 2
     dm = env.n.dms[-1][1]
     assert "Приз выдаёшь сам" in dm and all(f"<code>{u}</code>" in dm for u in order)
     assert "🏆 победитель" in json.dumps(env.pages[0][1], ensure_ascii=False)
@@ -368,7 +366,7 @@ def test_custom_prize_by_place(env):
         await settle(env)
         return r
     r = run(go())
-    assert r["winners"] == 3 and "🥇 1000 ⭐" in r["post_html"] and "🥉 Промокод" in r["post_html"]
+    assert r["winners"] == 3
     order = expected_order(r["seed"], list(range(1, 5)))
     final = env.bot.edits[-1][len(r["post_html"]):]
     lines = [x for x in final.split("\n") if x.startswith(("🥇", "🥈", "🥉"))]

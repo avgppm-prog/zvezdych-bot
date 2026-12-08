@@ -1,10 +1,11 @@
 """Розыгрыши: пост с кнопкой «Участвовать (N)» в канале или чате -> в назначенное время (или по кнопке владельца)
 случайные победители -> релеер дарит им подарки или передаёт НФТ -> итоги дописываются внизу того же поста,
-кнопка со счётчиком остаётся, рядом появляется «🔍 Проверить результаты».
+кнопка со счётчиком остаётся, в последней строке - ссылка «Проверить результаты».
 
 - Участвовать можно один раз; боты не участвуют. Если заданы каналы для подписки - бот проверяет подписку при
   нажатии и ещё раз при подведении итогов (отписавшиеся выбывают).
-- Честная жеребьёвка, которую можно проверить: при публикации бот загадывает секретный ключ и сразу пишет в посте
+- В посте - только текст и медиа владельца и одна кнопка «Участвовать (N)».
+- Честная жеребьёвка, которую можно проверить: при публикации бот загадывает секретный ключ и запоминает
   его хэш sha256. На итогах ключ раскрывается; участники нумеруются по порядку вступления, хэш списка L, на шаге k
   выбирается позиция int(sha256("ключ:L:k")) mod (сколько осталось). Ключ, список и ход жеребьёвки - на странице
   проверки (telegra.ph), пересчитать может кто угодно. Кроме победителей выбираются запасные: если победителю нельзя
@@ -68,19 +69,6 @@ def nft_link(item: dict) -> str:
 def custom_items(r: dict) -> list[str]:
     items = r.get("items")
     return items if isinstance(items, list) else json.loads(items or "[]")
-
-
-def prize_text(r: dict) -> str:
-    """Подпись приза для поста."""
-    if r.get("prize_kind") == "custom":
-        items = custom_items(r)
-        if len(items) > 1:
-            return "🎁 Призы:\n" + "\n".join(f"{place(i)} {esc(t)}" for i, t in enumerate(items, 1))
-        return f"🎁 Приз: {esc(items[0] if items else '')}" + (" каждому" if r.get("winners", 1) > 1 else "")
-    if r.get("prize_kind") == "nft":
-        items = r["items"] if isinstance(r.get("items"), list) else json.loads(r.get("items") or "[]")
-        return "🎁 Призы:\n" + "\n".join(f"{place(i)} {nft_link(it)}" for i, it in enumerate(items, 1))
-    return f"🎁 Приз: {esc(r['label'])} каждому"
 
 
 def esc(x) -> str:
@@ -152,14 +140,6 @@ def post_link(chat_id: int, username: str | None, message_id: int | None) -> str
     return f"https://t.me/c/{cid[4:] if cid.startswith('-100') else cid.lstrip('-')}/{message_id}"
 
 
-def footer(r: dict, ends_at: int | None, commit: str | None) -> str:
-    out = (f"\n\n🏆 Победителей: <b>{r['winners']}</b>\n{prize_text(r)}\n"
-           f"⏰ Итоги: <b>{esc(when_text(ends_at))}</b>")
-    if commit:
-        out += f"\n🔐 Хэш жеребьёвки: <code>{commit}</code>"
-    return out
-
-
 def mention(u: dict) -> str:
     if u.get("username"):
         return "@" + esc(u["username"])
@@ -180,18 +160,11 @@ class Raffles:
     # ---------- пост ----------
 
     def keyboard(self, r: dict):
-        """Кнопка участия со счётчиком (остаётся и после итогов), каналы для подписки, ссылка на проверку."""
+        """Одна кнопка - участие со счётчиком (остаётся и после итогов)."""
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        rows = [[InlineKeyboardButton(text=f"{r['button']} ({r.get('members_n') or 0})",
-                                      callback_data=f"rj:{r['id']}")]]
-        if r.get("check_url"):
-            rows.append([InlineKeyboardButton(text="🔍 Проверить результаты", url=r["check_url"])])
-        for ch in json.loads(r.get("required") or "[]"):
-            url = ch.get("url") or (f"https://t.me/{ch['username']}" if ch.get("username") else "")
-            if url:
-                rows.append([InlineKeyboardButton(text=f"📢 {ch.get('title') or ch.get('username')}", url=url)])
-        return InlineKeyboardMarkup(inline_keyboard=rows)
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text=f"{r['button']} ({r.get('members_n') or 0})", callback_data=f"rj:{r['id']}")]])
 
     async def _send(self, chat_id, body: str, photo: str | None, markup):
         """Пост; премиум-эмодзи не прошли (у владельца бота нет Premium) - отправляем без них."""
@@ -210,7 +183,7 @@ class Raffles:
         raise ApiError("send", "Не получилось отправить пост")
 
     async def preview(self, chat_id: int, d: dict) -> None:
-        body = dr.render_html(d["text"], {}) + footer(self._prize_row(d), self.ends_at(d), "0" * 64)
+        body = dr.render_html(d["text"], {})          # в посте - только то, что прислал владелец
         fake = {"id": 0, "button": d["button"], "members_n": 0, "required": json.dumps(d["required"])}
         await self._send(chat_id, body, d.get("photo"), self.keyboard(fake))
 
@@ -277,7 +250,7 @@ class Raffles:
         seed = secrets.token_hex(32)
         commit = sha(seed)
         g = d.get("gift") if d.get("prize_kind", "gift") == "gift" else {"id": d["prize_kind"], "price": 0}
-        body = dr.render_html(d["text"], {}) + footer(row, ends_at, commit)
+        body = dr.render_html(d["text"], {})          # в посте - только то, что прислал владелец
         async with self.db.tx() as tx:
             cur = await tx.run(
                 "INSERT INTO raffles(created_at, owner_id, chat_id, chat_title, chat_username, post_html, photo, "
@@ -503,11 +476,11 @@ class Raffles:
             lines.append(f"{place(i)} {mention(w)} — {prize}")
         tail = "\n🎁 Организатор свяжется с победителями. Поздравляем!" if custom else \
             "\n🎁 Призы отправлены. Поздравляем!"
+        check = f'\n\n<i><a href="{esc(r["check_url"])}">Проверить результаты</a></i>' if r.get("check_url") else ""
         base = tg_len(r["post_html"])
         for n in range(len(lines), -1, -1):
-            more = f"\n…и ещё {len(lines) - n} — все победители по кнопке «Проверить результаты»" \
-                if n < len(lines) else ""
-            block = head + "\n" + "\n".join(lines[:n]) + more + tail
+            more = f"\n…и ещё {len(lines) - n} — все победители по ссылке ниже" if n < len(lines) else ""
+            block = head + "\n" + "\n".join(lines[:n]) + more + tail + check
             if base + tg_len(block) <= limit:
                 return block
         return ""
@@ -584,9 +557,9 @@ class Raffles:
                  f"призовых мест: {r['winners']}."),
             cp.h("Победители"), cp.lines(prize_lines),
             cp.h("Как проверить"),
-            cp.p("1. До итогов в посте был опубликован хэш жеребьёвки. Проверьте, что sha256 от ключа ниже "
-                 "совпадает с ним — значит, ключ не меняли после публикации."),
-            cp.p("Хэш из поста: ", {"tag": "code", "children": [r["commit_hash"] or ""]}),
+            cp.p("1. Ключ жеребьёвки бот загадал в момент публикации розыгрыша и тогда же записал его хэш. "
+                 "Проверьте, что sha256 от ключа совпадает с хэшем."),
+            cp.p("Хэш ключа: ", {"tag": "code", "children": [r["commit_hash"] or ""]}),
             cp.p("Ключ: ", {"tag": "code", "children": [r["seed"] or ""]}),
             cp.p("2. Участники пронумерованы по порядку вступления (список внизу). L = sha256 от их id, "
                  "записанных через перевод строки: ", {"tag": "code", "children": [log_.get("list_hash", "")]}),
