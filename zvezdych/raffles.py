@@ -154,17 +154,24 @@ class Raffles:
         self.g = giveaways
         self.notifier = notifier
         self.dirty: set[int] = set()             # у каких постов обновить счётчик на кнопке
+        self.username: str | None = None         # @username бота: кнопка ведёт в бота через /start rf<id>
+        self.after_join = None                   # async f(message) - что показать после участия (меню заданий)
         self.drawing: set[int] = set()
         giveaways.hooks.append(self.on_delivered)
 
     # ---------- пост ----------
 
     def keyboard(self, r: dict):
-        """Одна кнопка - участие со счётчиком (остаётся и после итогов)."""
+        """Одна кнопка - участие со счётчиком (остаётся и после итогов). Ведёт в бота: /start rf<id> - человек
+        запускает бота и участвует уже в личке."""
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-            text=f"{r['button']} ({r.get('members_n') or 0})", callback_data=f"rj:{r['id']}")]])
+        text = f"{r['button']} ({r.get('members_n') or 0})"
+        if self.username:
+            btn = InlineKeyboardButton(text=text, url=f"https://t.me/{self.username}?start=rf{r['id']}")
+        else:
+            btn = InlineKeyboardButton(text=text, callback_data=f"rj:{r['id']}")
+        return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
     async def _send(self, chat_id, body: str, photo: str | None, markup):
         """Пост; премиум-эмодзи не прошли (у владельца бота нет Premium) - отправляем без них."""
@@ -330,7 +337,7 @@ class Raffles:
         if missing:
             names = ", ".join(("@" + c["username"]) if c.get("username") else (c.get("title") or "канал")
                               for c in missing)
-            return f"Чтобы участвовать, подпишись: {names} — и нажми ещё раз"
+            return f"Чтобы участвовать, подпишись: {names} — и нажми кнопку под постом ещё раз"
         name = " ".join(x for x in [user.first_name, getattr(user, "last_name", None)] if x) or None
         cur = await self.db.run("INSERT OR IGNORE INTO raffle_members(raffle_id, user_id, username, name, joined_at) "
                                 "VALUES (?, ?, ?, ?, ?)", (rid, user.id, user.username, name, int(time.time())))
@@ -629,11 +636,38 @@ class Raffles:
                 log.exception("raffles tick")
             await asyncio.sleep(15)
 
+    async def join_text(self, rid: int, user) -> str:
+        """Ответ в личке на /start rf<id>."""
+        r = await self.get(rid)
+        text = await self.join(rid, user)
+        if r and text.startswith("🎉"):
+            link = post_link(r["chat_id"], r["chat_username"], r["message_id"])
+            text = "🎉 <b>Ты участвуешь в розыгрыше!</b>\n\nИтоги — " + esc(when_text(r["ends_at"])) + \
+                (f'. <a href="{esc(link)}">Пост розыгрыша</a>' if link else "") + "\nУдачи! 🍀"
+        else:
+            text = esc(text)
+        return text
+
     def router(self):
         from aiogram import F, Router
-        from aiogram.types import CallbackQuery
+        from aiogram.filters import CommandStart
+        from aiogram.types import CallbackQuery, Message
 
         r = Router(name="raffles")
+
+        @r.message(CommandStart(deep_link=True, magic=F.args.regexp(r"^rf\d+$")), F.chat.type == "private")
+        async def start_join(message: Message, command) -> None:
+            try:
+                text = await self.join_text(int(command.args[2:]), message.from_user)
+            except Exception:  # noqa: BLE001
+                log.exception("raffle join")
+                text = "Что-то пошло не так, нажми кнопку под постом ещё раз"
+            await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
+            if self.after_join is not None:
+                try:
+                    await self.after_join(message)
+                except Exception:  # noqa: BLE001
+                    log.exception("after join")
 
         @r.callback_query(F.data.startswith("rj:"))
         async def join(cq: CallbackQuery) -> None:

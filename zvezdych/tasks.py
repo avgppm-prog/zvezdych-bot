@@ -1,0 +1,426 @@
+"""Задания и баллы: участник в личке бота выполняет задания (подписка на канал, бот-партнёр, ссылка, пригласить
+друга), получает баллы ✨ и меняет их в магазине на подарки - их выдаёт релеер через общую очередь раздач.
+
+- Подписку бот проверяет сам (он должен быть админом в канале). Бот-партнёр и ссылку проверить нельзя - они
+  засчитываются по кнопке «Проверить», но не раньше чем через несколько секунд после открытия задания.
+- Друг засчитывается, когда пришёл по ссылке-приглашению впервые и выполнил своё первое задание (от накруток).
+- Баллы меняются только в одной транзакции (нельзя уйти в минус, нельзя купить последний товар дважды). Если подарок
+  отправить не вышло - баллы возвращаются, товар - на склад.
+"""
+import html
+import json
+import logging
+import re
+import time
+
+from . import giveaways as gw
+from .errors import ApiError
+
+log = logging.getLogger(__name__)
+CFG_KEY = "tasks_cfg"
+DEFAULTS = {"ref_reward": 50}
+UNIT = "✨"
+KINDS = {"channel": "📢", "bot": "🤖", "link": "🔗"}
+VISIT_SECONDS = 8                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
+MEMBER_OK = ("creator", "administrator", "member")
+
+
+def esc(x) -> str:
+    return html.escape(str(x if x is not None else ""))
+
+
+def pts(n: int) -> str:
+    return f"{n} {UNIT}"
+
+
+class Tasks:
+    def __init__(self, db, bot, giveaways: gw.Giveaways, notifier=None, chat_id=lambda: None):
+        self.db = db
+        self.bot = bot
+        self.g = giveaways
+        self.notifier = notifier
+        self.chat_id = chat_id                    # чат проекта: там релеер ищет покупателей
+        self.cfg = dict(DEFAULTS)
+        self.opened: dict[tuple[int, int], float] = {}   # (user, task) -> когда открыл задание
+        self.username: str | None = None
+        self.owner_ids = lambda: []
+        giveaways.hooks.append(self.on_delivered)
+
+    async def load(self) -> None:
+        self.cfg = {**DEFAULTS, **(await self.db.get_setting(CFG_KEY, {}) or {})}
+
+    async def save_cfg(self, **kw) -> None:
+        self.cfg.update(kw)
+        await self.db.set_setting(CFG_KEY, self.cfg)
+
+    # ---------- участники и баланс ----------
+
+    async def touch(self, user, ref: int | None = None) -> dict:
+        """Запомнить человека (при /start). ref - кто пригласил: только для новых и не себя."""
+        name = " ".join(x for x in [user.first_name, getattr(user, "last_name", None)] if x) or None
+        row = await self.db.one("SELECT * FROM users WHERE user_id = ?", (user.id,))
+        if row is None:
+            ok_ref = None
+            if ref and ref != user.id and await self.db.one("SELECT 1 FROM users WHERE user_id = ?", (ref,)):
+                ok_ref = ref
+            await self.db.run("INSERT OR IGNORE INTO users(user_id, username, name, ref_by, created_at) "
+                              "VALUES (?, ?, ?, ?, ?)", (user.id, user.username, name, ok_ref, int(time.time())))
+        else:
+            await self.db.run("UPDATE users SET username = ?, name = ? WHERE user_id = ?",
+                              (user.username, name, user.id))
+        return await self.db.one("SELECT * FROM users WHERE user_id = ?", (user.id,))
+
+    async def balance(self, uid: int) -> int:
+        row = await self.db.one("SELECT balance FROM users WHERE user_id = ?", (uid,))
+        return row["balance"] if row else 0
+
+    async def credit(self, tx, uid: int, delta: int, reason: str) -> None:
+        await tx.run("UPDATE users SET balance = balance + ?, earned = earned + ? WHERE user_id = ?",
+                     (delta, max(0, delta), uid))
+        await tx.run("INSERT INTO ledger(user_id, delta, reason, at) VALUES (?, ?, ?, ?)",
+                     (uid, delta, reason, int(time.time())))
+
+    async def adjust(self, uid: int, delta: int, reason: str) -> int:
+        """Ручное начисление/списание владельцем. Баланс не уходит в минус."""
+        async with self.db.tx() as tx:
+            row = await tx.one("SELECT balance FROM users WHERE user_id = ?", (uid,))
+            if not row:
+                raise ApiError("no_user", "Такой человек ещё не запускал бота")
+            delta = max(delta, -row["balance"])
+            await self.credit(tx, uid, delta, reason)
+        return await self.balance(uid)
+
+    # ---------- задания ----------
+
+    async def add_task(self, kind: str, title: str, url: str, reward: int, chat_id: int | None = None,
+                       max_done: int = 0) -> int:
+        if kind not in KINDS:
+            raise ApiError("invalid", "Неизвестный тип задания")
+        if not 1 <= reward <= 1_000_000:
+            raise ApiError("invalid", "Награда - от 1 до 1 000 000")
+        if not re.match(r"^(https?://|tg://)", url or ""):
+            raise ApiError("invalid", "Нужна ссылка https://... или t.me/...")
+        cur = await self.db.run("INSERT INTO tasks(kind, title, url, chat_id, reward, max_done, created_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?)", (kind, title[:60], url, chat_id, reward, max_done,
+                                                               int(time.time())))
+        return cur.lastrowid
+
+    async def all_tasks(self) -> list[dict]:
+        return await self.db.all("SELECT * FROM tasks ORDER BY active DESC, id DESC")
+
+    async def open_tasks(self, uid: int) -> list[dict]:
+        """Задания, которые человек ещё не выполнил (и которые не кончились)."""
+        return await self.db.all(
+            "SELECT * FROM tasks t WHERE active = 1 AND (max_done = 0 OR done < max_done) AND NOT EXISTS "
+            "(SELECT 1 FROM task_done d WHERE d.task_id = t.id AND d.user_id = ?) ORDER BY id", (uid,))
+
+    def open(self, uid: int, task_id: int, now: float | None = None) -> None:
+        self.opened[(uid, task_id)] = time.time() if now is None else now
+
+    async def check(self, user, task_id: int, now: float | None = None) -> str:
+        """Нажали «Проверить». Возвращает текст ответа; при успехе начисляет баллы."""
+        now = time.time() if now is None else now
+        t = await self.db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        if not t or not t["active"]:
+            return "Это задание больше не доступно"
+        if await self.db.one("SELECT 1 FROM task_done WHERE task_id = ? AND user_id = ?", (task_id, user.id)):
+            return "✅ Уже выполнено"
+        if t["max_done"] and t["done"] >= t["max_done"]:
+            return "Это задание уже выполнили максимальное число раз"
+        if t["kind"] == "channel":
+            try:
+                m = await self.bot.get_chat_member(t["chat_id"], user.id)
+                status = getattr(m.status, "value", m.status)
+                ok = status in MEMBER_OK or (status == "restricted" and getattr(m, "is_member", False))
+            except Exception as e:  # noqa: BLE001
+                log.warning("task %s check: %s", task_id, type(e).__name__)
+                return "Не получилось проверить подписку, попробуй чуть позже"
+            if not ok:
+                return "Ты ещё не подписан. Подпишись по кнопке и нажми «Проверить»"
+        else:
+            started = self.opened.get((user.id, task_id))
+            if started is None or now - started < VISIT_SECONDS:
+                self.opened.setdefault((user.id, task_id), now)
+                return "Сначала открой ссылку и выполни задание, потом нажми «Проверить»"
+        ref_paid = None
+        async with self.db.tx() as tx:
+            cur = await tx.run("INSERT OR IGNORE INTO task_done(task_id, user_id, at) VALUES (?, ?, ?)",
+                               (task_id, user.id, int(now)))
+            if not cur.rowcount:
+                return "✅ Уже выполнено"
+            await tx.run("UPDATE tasks SET done = done + 1 WHERE id = ?", (task_id,))
+            await self.credit(tx, user.id, t["reward"], f"task:{task_id}")
+            u = await tx.one("SELECT ref_by, ref_paid FROM users WHERE user_id = ?", (user.id,))
+            reward = int(self.cfg.get("ref_reward") or 0)
+            if u and u["ref_by"] and not u["ref_paid"] and reward > 0:
+                await tx.run("UPDATE users SET ref_paid = 1 WHERE user_id = ?", (user.id,))
+                await self.credit(tx, u["ref_by"], reward, f"ref:{user.id}")
+                ref_paid = (u["ref_by"], reward)
+        self.opened.pop((user.id, task_id), None)
+        if ref_paid:
+            await self._send(ref_paid[0], f"👥 Твой друг выполнил первое задание — тебе +{pts(ref_paid[1])}!")
+        return f"✅ Задание выполнено! +{pts(t['reward'])}"
+
+    # ---------- приглашения ----------
+
+    def ref_link(self, uid: int) -> str:
+        return f"https://t.me/{self.username}?start=r{uid}" if self.username else ""
+
+    async def ref_stats(self, uid: int) -> dict:
+        row = await self.db.one("SELECT COUNT(*) n, SUM(ref_paid) paid FROM users WHERE ref_by = ?", (uid,))
+        return {"invited": row["n"] or 0, "paid": row["paid"] or 0}
+
+    # ---------- магазин ----------
+
+    async def add_item(self, kind: str, title: str, price: int, gift: dict | None = None, item: dict | None = None,
+                       stock: int = -1) -> int:
+        if not 1 <= price <= 100_000_000:
+            raise ApiError("invalid", "Цена - от 1 балла")
+        if kind == "nft":
+            if await self.db.one("SELECT 1 FROM shop WHERE kind = 'nft' AND active = 1 AND item LIKE ?",
+                                 (f'%"slug": "{item["slug"]}"%',)):
+                raise ApiError("busy", "Этот НФТ уже в магазине")
+            stock = 1
+        cur = await self.db.run(
+            "INSERT INTO shop(kind, gift_id, title, price, stars, item, stock, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (kind, str(gift["id"]) if gift else None, title[:60], price,
+             int(gift["price"]) if gift else int((item or {}).get("fee") or 0),
+             json.dumps(item, ensure_ascii=False) if item else None, stock, int(time.time())))
+        return cur.lastrowid
+
+    async def items(self, only_active: bool = True) -> list[dict]:
+        where = "WHERE active = 1 AND (stock < 0 OR sold < stock)" if only_active else ""
+        return await self.db.all(f"SELECT * FROM shop {where} ORDER BY price, id")
+
+    async def buy(self, user, item_id: int) -> int:
+        """Списать баллы и поставить подарок в очередь релеера. Возвращает id заказа."""
+        async with self.db.tx() as tx:
+            it = await tx.one("SELECT * FROM shop WHERE id = ?", (item_id,))
+            if not it or not it["active"] or (it["stock"] >= 0 and it["sold"] >= it["stock"]):
+                raise ApiError("gone", "Этот подарок закончился")
+            cur = await tx.run("UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                               (it["price"], user.id, it["price"]))
+            if not cur.rowcount:
+                raise ApiError("funds", f"Не хватает баллов: нужно {pts(it['price'])}")
+            await tx.run("INSERT INTO ledger(user_id, delta, reason, at) VALUES (?, ?, ?, ?)",
+                         (user.id, -it["price"], f"shop:{item_id}", int(time.time())))
+            await tx.run("UPDATE shop SET sold = sold + 1 WHERE id = ?", (item_id,))
+            oid = (await tx.run("INSERT INTO orders(user_id, shop_id, price, status, at) VALUES (?, ?, ?, 'sending', ?)",
+                                (user.id, item_id, it["price"], int(time.time())))).lastrowid
+        name = " ".join(x for x in [user.first_name, getattr(user, "last_name", None)] if x) or None
+        nft = json.loads(it["item"]) if it["kind"] == "nft" else None
+        try:
+            await self.g.create({"link": "-", "key": f"shop/{oid}", "title": it["title"], "chat_id": self.chat_id(),
+                                 "users": [{"user_id": user.id, "username": user.username, "name": name,
+                                            "msg_id": None}],
+                                 "count": 1, "mode": "first", "label": it["title"], "items": [nft] if nft else None,
+                                 "gift": {"id": it["gift_id"] or "nft", "emoji": "🎁", "price": it["stars"]},
+                                 "delay": (3, 6)}, (self.owner_ids() or [None])[0])
+        except Exception as e:  # noqa: BLE001
+            log.exception("shop order %s", oid)
+            await self._refund(oid, f"не удалось поставить в очередь: {type(e).__name__}")
+            raise ApiError("error", "Не получилось оформить обмен, баллы вернули")
+        return oid
+
+    async def _refund(self, oid: int, error: str) -> None:
+        async with self.db.tx() as tx:
+            o = await tx.one("SELECT * FROM orders WHERE id = ?", (oid,))
+            if not o or o["status"] not in ("sending",):
+                return
+            await tx.run("UPDATE orders SET status = 'refunded', error = ? WHERE id = ?", (error, oid))
+            await tx.run("UPDATE shop SET sold = sold - 1 WHERE id = ?", (o["shop_id"],))
+            await tx.run("UPDATE users SET balance = balance + ? WHERE user_id = ?", (o["price"], o["user_id"]))
+            await tx.run("INSERT INTO ledger(user_id, delta, reason, at) VALUES (?, ?, ?, ?)",
+                         (o["user_id"], o["price"], f"refund:{oid}", int(time.time())))
+
+    async def on_delivered(self, gid: int) -> None:
+        """Выдача заказа закончилась: отправлен - сообщаем; не вышло - возвращаем баллы."""
+        g = await self.db.one("SELECT * FROM giveaways WHERE id = ?", (gid,))
+        key = (g or {}).get("post_key") or ""
+        if not key.startswith("shop/"):
+            return
+        oid = int(key[5:])
+        o = await self.db.one("SELECT * FROM orders WHERE id = ?", (oid,))
+        u = await self.db.one("SELECT * FROM giveaway_users WHERE giveaway_id = ?", (gid,))
+        if not o or o["status"] != "sending":
+            return
+        status = (u or {}).get("status")
+        if status == "sent":
+            await self.db.run("UPDATE orders SET status = 'sent' WHERE id = ?", (oid,))
+            await self._send(o["user_id"], f"🎁 Подарок «{esc(g['label'])}» отправлен! Загляни в профиль Telegram.")
+        elif status == "unclear":
+            await self.db.run("UPDATE orders SET status = 'unclear', error = ? WHERE id = ?", (u.get("error"), oid))
+            await self._send(o["user_id"], "⏳ Подарок отправлен, но Telegram не подтвердил доставку. Если он не "
+                                           "придёт — напиши организатору.")
+        else:
+            why = (u or {}).get("error") or g.get("error") or "не получилось отправить"
+            await self._refund(oid, why)
+            hint = ""
+            if (u or {}).get("status") == "failed":
+                hint = "\nПроверь, что в настройках приватности Telegram разрешено получать подарки, и что у тебя " \
+                       "есть username (или ты в чате проекта)."
+            await self._send(o["user_id"], f"😔 Подарок «{esc(g['label'])}» отправить не получилось ({esc(why)}). "
+                                           f"Баллы вернули на баланс.{hint}")
+
+    async def _send(self, uid: int, text: str) -> None:
+        try:
+            await self.bot.send_message(uid, text, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception as e:  # noqa: BLE001 - человек заблокировал бота
+            log.info("tasks dm %s: %s", uid, type(e).__name__)
+
+    async def stats(self) -> dict:
+        u = await self.db.one("SELECT COUNT(*) n, COALESCE(SUM(balance), 0) bal, COALESCE(SUM(earned), 0) earned "
+                              "FROM users")
+        o = await self.db.one("SELECT COUNT(*) n FROM orders WHERE status IN ('sent', 'unclear')")
+        return {"users": u["n"], "balance": u["bal"], "earned": u["earned"], "orders": o["n"]}
+
+    # ---------- меню участника ----------
+
+    def _kb(self, rows):
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(**btn) for btn in row] for row in rows
+                                                     if row])
+
+    async def screen_home(self, user) -> tuple[str, object]:
+        bal = await self.balance(user.id)
+        n = len(await self.open_tasks(user.id))
+        text = (f"⭐ <b>Звёздыч</b>\n\nТвой баланс: <b>{pts(bal)}</b>\n\n"
+                "Выполняй задания, зови друзей и меняй баллы на подарки Telegram!")
+        rows = [[{"text": f"📋 Задания ({n})" if n else "📋 Задания", "callback_data": "u:t"}],
+                [{"text": "🎁 Обменять баллы", "callback_data": "u:s"},
+                 {"text": "👥 Пригласить друга", "callback_data": "u:r"}]]
+        return text, self._kb(rows)
+
+    async def screen_tasks(self, user):
+        tasks = await self.open_tasks(user.id)
+        if not tasks:
+            return ("📋 Заданий пока нет — ты всё выполнил! Загляни позже.",
+                    self._kb([[{"text": "← Назад", "callback_data": "u:h"}]]))
+        rows = [[{"text": f"{KINDS.get(t['kind'], '•')} {t['title']} · +{pts(t['reward'])}",
+                  "callback_data": f"u:t:{t['id']}"}] for t in tasks[:30]]
+        rows.append([{"text": "← Назад", "callback_data": "u:h"}])
+        return "📋 <b>Задания</b>\n\nВыбери задание, выполни его и нажми «Проверить».", self._kb(rows)
+
+    async def screen_task(self, user, task_id: int):
+        t = await self.db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        if not t or not t["active"]:
+            return await self.screen_tasks(user)
+        self.open(user.id, task_id)
+        what = {"channel": "Подпишись на канал", "bot": "Запусти бота", "link": "Перейди по ссылке"}[t["kind"]]
+        text = f"{KINDS[t['kind']]} <b>{esc(t['title'])}</b>\n\n{what} и нажми «Проверить».\nНаграда: <b>+{pts(t['reward'])}</b>"
+        go = {"channel": "📢 Подписаться", "bot": "🤖 Открыть бота", "link": "🔗 Открыть"}[t["kind"]]
+        return text, self._kb([[{"text": go, "url": t["url"]}],
+                               [{"text": "✅ Проверить", "callback_data": f"u:c:{task_id}"}],
+                               [{"text": "← К заданиям", "callback_data": "u:t"}]])
+
+    async def screen_shop(self, user):
+        bal = await self.balance(user.id)
+        items = await self.items()
+        lines = [f"🎁 <b>Обмен баллов</b>\n\nТвой баланс: <b>{pts(bal)}</b>"]
+        if not items:
+            lines.append("\nПодарков пока нет — скоро появятся!")
+        rows = [[{"text": f"{it['title']} — {pts(it['price'])}" + ("" if bal >= it["price"] else " 🔒"),
+                  "callback_data": f"u:b:{it['id']}"}] for it in items[:30]]
+        rows.append([{"text": "← Назад", "callback_data": "u:h"}])
+        return "\n".join(lines), self._kb(rows)
+
+    async def screen_ref(self, user):
+        st = await self.ref_stats(user.id)
+        link = self.ref_link(user.id)
+        reward = int(self.cfg.get("ref_reward") or 0)
+        text = (f"👥 <b>Пригласи друга</b>\n\nОтправь другу свою ссылку. Когда он запустит бота и выполнит первое "
+                f"задание, тебе начислится <b>+{pts(reward)}</b>.\n\nТвоя ссылка:\n<code>{esc(link)}</code>\n\n"
+                f"Пришли по ссылке: {st['invited']}, засчитано: {st['paid']}") if reward else \
+            "👥 Приглашения друзей сейчас не награждаются."
+        rows = [[{"text": "📤 Отправить другу", "url": f"https://t.me/share/url?url={link}"}]] if reward and link else []
+        rows.append([{"text": "← Назад", "callback_data": "u:h"}])
+        return text, self._kb(rows)
+
+    async def on_button(self, cq) -> None:
+        data, user = cq.data, cq.from_user
+        await self.touch(user)
+        note, alert = None, False
+        if data == "u:h":
+            screen = await self.screen_home(user)
+        elif data == "u:t":
+            screen = await self.screen_tasks(user)
+        elif data.startswith("u:t:"):
+            screen = await self.screen_task(user, int(data[4:]))
+        elif data.startswith("u:c:"):
+            note = await self.check(user, int(data[4:]))
+            alert = True
+            screen = await self.screen_tasks(user) if note.startswith("✅") else None
+        elif data == "u:s":
+            screen = await self.screen_shop(user)
+        elif data.startswith("u:b:"):
+            it = await self.db.one("SELECT * FROM shop WHERE id = ?", (int(data[4:]),))
+            if not it:
+                screen = await self.screen_shop(user)
+            else:
+                bal = await self.balance(user.id)
+                if bal < it["price"]:
+                    note, alert, screen = f"Не хватает баллов: нужно {pts(it['price'])}, у тебя {pts(bal)}", True, None
+                else:
+                    screen = (f"Обменять <b>{pts(it['price'])}</b> на «{esc(it['title'])}»?\n\nПодарок придёт тебе в "
+                              "Telegram от нашего аккаунта для призов.",
+                              self._kb([[{"text": "✅ Обменять", "callback_data": f"u:B:{it['id']}"},
+                                         {"text": "Отмена", "callback_data": "u:s"}]]))
+        elif data.startswith("u:B:"):
+            try:
+                await self.buy(user, int(data[4:]))
+                note = "🎁 Готово! Подарок уже в очереди — придёт в течение пары минут."
+            except ApiError as e:
+                note = e.message
+            alert = True
+            screen = await self.screen_shop(user)
+        elif data == "u:r":
+            screen = await self.screen_ref(user)
+        else:
+            screen = await self.screen_home(user)
+        if screen is not None:
+            try:
+                await cq.message.edit_text(screen[0], reply_markup=screen[1], parse_mode="HTML",
+                                           disable_web_page_preview=True)
+            except Exception as e:  # noqa: BLE001
+                if "not modified" not in str(e):
+                    await cq.message.answer(screen[0], reply_markup=screen[1], parse_mode="HTML",
+                                            disable_web_page_preview=True)
+        await cq.answer(note, show_alert=alert)
+
+    async def send_home(self, message) -> None:
+        text, kb = await self.screen_home(message.from_user)
+        await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+
+    def router(self, is_owner):
+        from aiogram import F, Router
+        from aiogram.filters import Command, CommandObject, CommandStart
+        from aiogram.types import CallbackQuery, Message
+
+        r = Router(name="tasks")
+        private = F.chat.type == "private"
+
+        @r.message(CommandStart(), private, lambda m: not is_owner(m.from_user.id) or
+                   bool(re.match(r"^/start\s+r\d+", m.text or "")))
+        async def start(message: Message, command: CommandObject) -> None:
+            ref = None
+            m = re.fullmatch(r"r(\d+)", command.args or "")
+            if m:
+                ref = int(m.group(1))
+            await self.touch(message.from_user, ref)
+            await self.send_home(message)
+
+        @r.message(Command("tasks", "menu"), private)
+        async def menu(message: Message) -> None:
+            await self.touch(message.from_user)
+            await self.send_home(message)
+
+        @r.callback_query(F.data.startswith("u:"))
+        async def button(cq: CallbackQuery) -> None:
+            try:
+                await self.on_button(cq)
+            except Exception:  # noqa: BLE001
+                log.exception("tasks button")
+                await cq.answer("Что-то пошло не так, попробуй ещё раз", show_alert=True)
+
+        return r

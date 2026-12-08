@@ -248,6 +248,8 @@ class Giveaways:
         g = await self.db.one("SELECT * FROM giveaways WHERE id = ?", (gid,))
         if not g or not g["owner_id"] or self.notifier is None:
             return
+        if str(g["post_key"]).startswith("shop/") and g["status"] == "done":
+            return          # обмен баллов прошёл - владельцу не пишем (покупателю пишет магазин)
         p = await self.progress(gid)
         head = {"done": "✅ Раздача завершена", "stopped": "⛔ Раздача остановлена",
                 "failed": "⚠️ Раздача прервалась"}.get(g["status"], "Раздача")
@@ -267,7 +269,8 @@ class Giveaways:
             pass
 
     async def recent(self, n: int = 5) -> list[dict]:
-        rows = await self.db.all("SELECT * FROM giveaways WHERE post_key NOT LIKE 'raffle/%' ORDER BY id DESC LIMIT ?",
+        rows = await self.db.all("SELECT * FROM giveaways WHERE post_key NOT LIKE 'raffle/%' AND post_key NOT LIKE "
+                                 "'shop/%' ORDER BY id DESC LIMIT ?",
                                  (n,))
         for r in rows:
             r["progress"] = await self.progress(r["id"])

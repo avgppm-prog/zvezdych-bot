@@ -95,6 +95,64 @@ CREATE TABLE IF NOT EXISTS raffle_members (
     joined_at INTEGER NOT NULL,
     PRIMARY KEY (raffle_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS users (
+    user_id    INTEGER PRIMARY KEY,
+    username   TEXT,
+    name       TEXT,
+    balance    INTEGER NOT NULL DEFAULT 0,   -- баллы
+    earned     INTEGER NOT NULL DEFAULT 0,   -- заработано всего
+    ref_by     INTEGER,                      -- кто пригласил
+    ref_paid   INTEGER NOT NULL DEFAULT 0,   -- награда пригласившему выплачена
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,                -- channel | bot | link
+    title      TEXT NOT NULL,
+    url        TEXT NOT NULL,
+    chat_id    INTEGER,                      -- канал для проверки подписки
+    reward     INTEGER NOT NULL,
+    max_done   INTEGER NOT NULL DEFAULT 0,   -- 0 - без ограничения
+    done       INTEGER NOT NULL DEFAULT 0,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_done (
+    task_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    at      INTEGER NOT NULL,
+    PRIMARY KEY (task_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS ledger (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    delta   INTEGER NOT NULL,
+    reason  TEXT,
+    at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shop (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,                -- gift | nft
+    gift_id    TEXT,
+    title      TEXT NOT NULL,
+    price      INTEGER NOT NULL,             -- в баллах
+    stars      INTEGER NOT NULL DEFAULT 0,   -- сколько звёзд стоит релееру
+    item       TEXT,                         -- JSON НФТ
+    stock      INTEGER NOT NULL DEFAULT -1,  -- -1 - без ограничения
+    sold       INTEGER NOT NULL DEFAULT 0,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    shop_id INTEGER NOT NULL,
+    price   INTEGER NOT NULL,
+    status  TEXT NOT NULL,                   -- sending | sent | unclear | refunded
+    error   TEXT,
+    at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """
 

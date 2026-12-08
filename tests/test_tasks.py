@@ -1,0 +1,256 @@
+"""Задания и баллы: проверки, без двойных начислений, рефералы от накруток, магазин, возврат баллов."""
+import asyncio
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from test_giveaways import FakeGifter, Notifier
+from test_raffles import SettingsDB
+from zvezdych import giveaways as gw
+from zvezdych import tasks as tk
+from zvezdych.errors import ApiError
+from zvezdych.gifter import SendError
+
+T0 = 1_765_000_000
+
+
+@pytest.fixture(autouse=True)
+def fake_aiogram(monkeypatch):
+    t = types.ModuleType("aiogram.types")
+    t.InlineKeyboardButton = lambda **k: k
+    t.InlineKeyboardMarkup = lambda **k: k
+    monkeypatch.setitem(sys.modules, "aiogram", types.ModuleType("aiogram"))
+    monkeypatch.setitem(sys.modules, "aiogram.types", t)
+
+
+class Bot:
+    def __init__(self):
+        self.members, self.dms = {}, []
+
+    async def get_chat_member(self, chat_id, user_id):
+        st = self.members.get((chat_id, user_id), "left")
+        if st == "error":
+            raise RuntimeError("Bad Request: member list is inaccessible")
+        return SimpleNamespace(status=st)
+
+    async def send_message(self, uid, text, **kw):
+        self.dms.append((uid, text))
+
+
+@pytest.fixture
+def env(monkeypatch):
+    g = FakeGifter()
+    monkeypatch.setattr(gw, "gifter", g)
+
+    async def nosleep(s):
+        pass
+    db, bot = SettingsDB(), Bot()
+    ga = gw.Giveaways(db, Notifier(), sleep=nosleep)
+    t = tk.Tasks(db, bot, ga, chat_id=lambda: -100777)
+    t.username = "zvezdych_bot"
+    return SimpleNamespace(g=g, db=db, bot=bot, ga=ga, t=t)
+
+
+def user(i, username=None):
+    return SimpleNamespace(id=i, first_name=f"U{i}", last_name=None, username=username)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+async def settle(env):
+    for _ in range(3):
+        for task in list(env.ga.tasks.values()):
+            await task
+        await asyncio.sleep(0)
+
+
+def test_channel_task(env):
+    async def go():
+        await env.t.load()
+        await env.t.touch(user(1))
+        tid = await env.t.add_task("channel", "Подпишись на Звёздыч", "https://t.me/zv", 50, chat_id=-1001)
+        a = await env.t.check(user(1), tid)
+        env.bot.members[(-1001, 1)] = "member"
+        b = await env.t.check(user(1), tid)
+        c = await env.t.check(user(1), tid)                    # второй раз не начисляем
+        return a, b, c, await env.t.balance(1), await env.t.open_tasks(1)
+    a, b, c, bal, left = run(go())
+    assert "не подписан" in a and b.startswith("✅") and "+50" in b and "Уже" in c and bal == 50 and left == []
+
+
+def test_visit_task_needs_time(env):
+    async def go():
+        await env.t.touch(user(1))
+        tid = await env.t.add_task("bot", "Запусти Boinkers", "https://t.me/boinker_bot?start=zv", 30)
+        a = await env.t.check(user(1), tid, now=T0)            # не открывал
+        env.t.open(1, tid, now=T0)
+        b = await env.t.check(user(1), tid, now=T0 + 3)        # слишком быстро
+        c = await env.t.check(user(1), tid, now=T0 + 10)
+        return a, b, c, await env.t.balance(1)
+    a, b, c, bal = run(go())
+    assert "Сначала открой" in a and "Сначала открой" in b and c.startswith("✅") and bal == 30
+
+
+def test_max_done_and_paused(env):
+    async def go():
+        tid = await env.t.add_task("link", "Пост", "https://t.me/zv/5", 5, max_done=1)
+        out = []
+        for i in (1, 2):
+            await env.t.touch(user(i))
+            env.t.open(i, tid, now=T0)
+            out.append(await env.t.check(user(i), tid, now=T0 + 9))
+        await env.db.run("UPDATE tasks SET active = 0")
+        return out, await env.t.open_tasks(3)
+    out, left = run(go())
+    assert out[0].startswith("✅") and "максимальное" in out[1] and left == []
+
+
+def test_referral_paid_after_first_task_once(env):
+    async def go():
+        await env.t.load()
+        await env.t.touch(user(1))
+        await env.t.touch(user(2), ref=1)
+        await env.t.touch(user(2), ref=1)                      # повторный /start по ссылке - ничего
+        await env.t.touch(user(3), ref=3)                      # сам себя - нельзя
+        await env.t.touch(user(1), ref=2)                      # уже был в боте - нельзя
+        before = await env.t.balance(1)
+        tid = await env.t.add_task("link", "Пост", "https://t.me/zv/5", 5)
+        tid2 = await env.t.add_task("link", "Пост 2", "https://t.me/zv/6", 5)
+        for t in (tid, tid2):
+            env.t.open(2, t, now=T0)
+            await env.t.check(user(2), t, now=T0 + 9)
+        return before, await env.t.balance(1), await env.t.ref_stats(1), \
+            await env.db.one("SELECT ref_by FROM users WHERE user_id = 3")
+    before, after, st, u3 = run(go())
+    assert before == 0 and after == 50 and st == {"invited": 1, "paid": 1} and u3["ref_by"] is None
+    assert env.bot.dms[-1][0] == 1 and "+50" in env.bot.dms[-1][1]
+
+
+def test_shop_buy_and_deliver(env):
+    async def go():
+        await env.t.touch(user(1, "a"))
+        await env.t.adjust(1, 120, "test")
+        iid = await env.t.add_item("gift", "🧸 Мишка", 100, gift={"id": "517", "price": 15})
+        oid = await env.t.buy(user(1, "a"), iid)
+        with pytest.raises(ApiError):
+            await env.t.buy(user(1, "a"), iid)                 # осталось 20 - не хватает
+        await settle(env)
+        return oid, await env.t.balance(1)
+    oid, bal = run(go())
+    assert bal == 20 and env.g.sent == [1]
+    assert run(env.db.one("SELECT status FROM orders WHERE id = ?", (oid,)))["status"] == "sent"
+    assert "отправлен" in env.bot.dms[-1][1]
+
+
+def test_shop_refund_on_failure(env):
+    async def go():
+        await env.t.touch(user(1))
+        await env.t.adjust(1, 100, "test")
+        iid = await env.t.add_item("gift", "🧸 Мишка", 100, gift={"id": "517", "price": 15}, stock=1)
+        env.g.fail = {1: [SendError("refused", "Получатель не принимает такие подарки")]}
+        await env.t.buy(user(1), iid)
+        await settle(env)
+        return iid, await env.t.balance(1), await env.t.items()
+    iid, bal, items = run(go())
+    assert bal == 100 and [i["id"] for i in items] == [iid]       # баллы и товар вернулись
+    assert "Баллы вернули" in env.bot.dms[-1][1] and "приватности" in env.bot.dms[-1][1]
+
+
+def test_shop_nft_sold_once(env):
+    nft = {"slug": "Pepe-1", "title": "Pepe #1", "msg_id": 7, "fee": 25}
+
+    async def go():
+        for i in (1, 2):
+            await env.t.touch(user(i))
+            await env.t.adjust(i, 1000, "test")
+        iid = await env.t.add_item("nft", "💎 Pepe #1", 500, item=nft)
+        with pytest.raises(ApiError):
+            await env.t.add_item("nft", "💎 Pepe #1", 500, item=nft)    # дважды в магазин - нельзя
+        await env.t.buy(user(1), iid)
+        with pytest.raises(ApiError):
+            await env.t.buy(user(2), iid)
+        await settle(env)
+        return await env.t.balance(2)
+    assert run(go()) == 1000 and env.g.nft == [(1, "Pepe-1")]
+
+
+def test_adjust_not_below_zero(env):
+    async def go():
+        await env.t.touch(user(1))
+        await env.t.adjust(1, 30, "x")
+        return await env.t.adjust(1, -100, "x")
+    assert run(go()) == 0
+    with pytest.raises(ApiError):
+        run(env.t.adjust(99, 5, "x"))
+
+
+def test_user_screens(env):
+    async def go():
+        await env.t.load()
+        await env.t.touch(user(1))
+        await env.t.add_task("link", "Пост", "https://t.me/zv/5", 5)
+        await env.t.add_item("gift", "🧸 Мишка", 100, gift={"id": "517", "price": 15})
+        return (await env.t.screen_home(user(1)), await env.t.screen_tasks(user(1)), await env.t.screen_shop(user(1)),
+                await env.t.screen_ref(user(1)))
+    home, tasks, shop, ref = run(go())
+    assert "0 ✨" in home[0] and home[1]["inline_keyboard"][0][0]["text"] == "📋 Задания (1)"
+    assert tasks[1]["inline_keyboard"][0][0]["text"] == "🔗 Пост · +5 ✨"
+    assert shop[1]["inline_keyboard"][0][0]["text"] == "🧸 Мишка — 100 ✨ 🔒"
+    assert "https://t.me/zvezdych_bot?start=r1" in ref[0]
+
+
+def test_admin_task_wizard(env, monkeypatch):
+    import importlib
+
+    class Any_:
+        def __getattr__(self, name):
+            return Any_()
+
+        def __call__(self, *a, **k):
+            return Any_()
+
+        def __eq__(self, other):
+            return Any_()
+    ag = types.ModuleType("aiogram")
+    ag.F, ag.Router = Any_(), Any_
+    flt = types.ModuleType("aiogram.filters")
+    flt.Command = flt.CommandStart = Any_
+    tp = sys.modules["aiogram.types"]
+    tp.CallbackQuery = tp.Message = object
+    monkeypatch.setitem(sys.modules, "aiogram", ag)
+    monkeypatch.setitem(sys.modules, "aiogram.filters", flt)
+    monkeypatch.delitem(sys.modules, "zvezdych.admin", raising=False)
+    admin_mod = importlib.import_module("zvezdych.admin")
+    adm = admin_mod.Admin(SimpleNamespace(db=env.db), None, lambda: [1], None, env.t)
+    out = []
+
+    class M:
+        def __init__(self, text):
+            self.text, self.photo = text, None
+            self.from_user = SimpleNamespace(id=1)
+
+        async def answer(self, text, **kw):
+            out.append(text)
+
+    class CQ:
+        def __init__(self, data):
+            self.data, self.from_user, self.message = data, SimpleNamespace(id=1), M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        await env.t.load()
+        await adm.on_tk_button(CQ("tk:add:bot"), "tk:add:bot")
+        for text in ("https://t.me/boinker_bot?start=zv", "Запусти Boinkers", "40"):
+            await adm.on_input(M(text))
+        adm.wait[1] = ("tk_ref",)
+        await adm.on_input(M("25"))
+        return await env.t.all_tasks()
+    tasks = run(go())
+    assert [(t["kind"], t["title"], t["reward"]) for t in tasks] == [("bot", "Запусти Boinkers", 40)]
+    assert env.t.cfg["ref_reward"] == 25 and "Участников в боте" in out[-1]

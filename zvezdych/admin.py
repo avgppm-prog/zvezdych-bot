@@ -4,6 +4,7 @@
 Числа и тексты бот спрашивает сообщением; /cancel - отменить ввод.
 """
 import html
+import json
 import logging
 import re
 import time
@@ -16,6 +17,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from . import drops as dr
 from . import giveaways as gw
 from . import media
+from . import tasks as tk
 from . import raffles as rf
 from .errors import ApiError
 from .gifter import gifter
@@ -108,8 +110,11 @@ def who(row: dict) -> str:
 
 
 class Admin:
-    def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids, raffles: "rf.Raffles" = None):
+    def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids, raffles: "rf.Raffles" = None,
+                 tasks: "tk.Tasks" = None):
         self.d = drops
+        self.t = tasks
+        self.tdrafts: dict[int, dict] = {}      # черновик задания / товара
         self.g = giveaways
         self.r = raffles
         self.rdrafts: dict[int, dict] = {}      # черновик розыгрыша владельца до «Опубликовать»
@@ -159,7 +164,7 @@ class Admin:
             lines.append(f"ничего — {max(0.0, 100 - total):g}%")
         rows = [
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
-            [b("🎲 Розыгрыши", "rf")],
+            [b("🎲 Розыгрыши", "rf"), b("📋 Задания и баллы", "tk")],
             [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
@@ -827,6 +832,200 @@ class Admin:
         self.wait.pop(uid, None)
         return await self.screen_rdraft(uid)
 
+    # ---------- задания и баллы ----------
+
+    async def screen_tasks_admin(self):
+        st = await self.t.stats()
+        tasks = await self.t.all_tasks()
+        lines = ["📋 <b>Задания и баллы</b>", "",
+                 f"Участников в боте: <b>{st['users']}</b> · на балансах: {st['balance']} ✨ · "
+                 f"заработано всего: {st['earned']} ✨ · обменов: {st['orders']}",
+                 "", "Люди видят задания в личке бота (/start). За задания — баллы ✨, баллы меняют на подарки в "
+                     "магазине.", ""]
+        rows = []
+        for t in tasks[:20]:
+            icon = "🟢" if t["active"] else "⏸"
+            lim = f"/{t['max_done']}" if t["max_done"] else ""
+            rows.append([b(f"{icon} {tk.KINDS.get(t['kind'], '')} {t['title']} · +{t['reward']} · {t['done']}{lim}",
+                           f"tk:v:{t['id']}")])
+        if not tasks:
+            lines.append("Заданий пока нет.")
+        ref = int(self.t.cfg.get("ref_reward") or 0)
+        rows += [[b("➕ Новое задание", "tk:add")],
+                 [b("🛒 Магазин", "tk:shop"), b(f"👥 За друга: {ref} ✨" if ref else "👥 За друга: выкл", "tk:ref")],
+                 [b("💰 Начислить / списать", "tk:adj"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_task_admin(self, tid: int):
+        t = await self.d.db.one("SELECT * FROM tasks WHERE id = ?", (tid,))
+        if not t:
+            return await self.screen_tasks_admin()
+        text = (f"{tk.KINDS.get(t['kind'], '')} <b>{esc(t['title'])}</b>\n\nСсылка: {esc(t['url'])}\n"
+                f"Награда: {t['reward']} ✨\nВыполнили: {t['done']}"
+                + (f" из {t['max_done']}" if t["max_done"] else "") + f"\nСтатус: {'идёт' if t['active'] else 'на паузе'}")
+        return text, kb([[b("⏸ Пауза" if t["active"] else "▶️ Включить", f"tk:tg:{tid}"),
+                          b("🗑 Удалить", f"tk:del:{tid}")], [b("← Назад", "tk")]])
+
+    async def screen_shop_admin(self):
+        items = await self.t.items(only_active=False)
+        lines = ["🛒 <b>Магазин</b>", "", "Что можно купить за баллы. Подарки выдаёт релеер — следи за звёздами на нём.", ""]
+        rows = []
+        for it in items:
+            if not it["active"]:
+                continue
+            stock = "∞" if it["stock"] < 0 else f"{max(0, it['stock'] - it['sold'])}"
+            rows.append([b(f"🗑 {it['title']} — {it['price']} ✨ · продано {it['sold']} · осталось {stock}",
+                           f"tk:sdel:{it['id']}")])
+        if not rows:
+            lines.append("Пока пусто.")
+        else:
+            lines.append("Нажми на товар, чтобы убрать его из магазина.")
+        rows += [[b("➕ Подарок Telegram", "tk:sg:0"), b("💎 НФТ релеера", "tk:sn")], [b("← Назад", "tk")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_shop_nft(self, uid: int):
+        busy = await self.r.reserved() if self.r else set()
+        in_shop = {json.loads(it["item"])["slug"] for it in await self.t.items() if it["kind"] == "nft"}
+        nfts = [it for it in await gifter.nfts() if it["slug"] not in busy | in_shop]
+        self.tdrafts[uid] = {"nfts": nfts}
+        if not nfts:
+            return "💎 Свободных НФТ на релеере нет.", kb([[b("← Назад", "tk:shop")]])
+        rows = [[b(f"{it['title']}" + (f" · {it['fee']}★" if it.get("fee") else ""), f"tk:snp:{i}")]
+                for i, it in enumerate(nfts[:40])]
+        rows.append([b("← Назад", "tk:shop")])
+        return "💎 Выбери НФТ для магазина (★ — комиссия Telegram за передачу):", kb(rows)
+
+    async def on_tk_button(self, cq: CallbackQuery, data: str):
+        uid = cq.from_user.id
+        db = self.d.db
+        if data == "tk":
+            return await self.screen_tasks_admin()
+        if data.startswith("tk:v:"):
+            return await self.screen_task_admin(int(data[5:]))
+        if data.startswith("tk:tg:"):
+            tid = int(data[6:])
+            await db.run("UPDATE tasks SET active = 1 - active WHERE id = ?", (tid,))
+            return await self.screen_task_admin(tid)
+        if data.startswith("tk:del:"):
+            tid = int(data[7:])
+            return "Удалить задание? Баллы, которые за него уже начислили, останутся.", \
+                kb([[b("Да, удалить", f"tk:del!:{tid}"), b("Нет", f"tk:v:{tid}")]])
+        if data.startswith("tk:del!:"):
+            await db.run("DELETE FROM tasks WHERE id = ?", (int(data[8:]),))
+            return await self.screen_tasks_admin()
+        if data == "tk:add":
+            return "Какое задание?", kb([[b("📢 Подписка на канал", "tk:add:channel")],
+                                         [b("🤖 Запустить бота", "tk:add:bot")],
+                                         [b("🔗 Перейти по ссылке", "tk:add:link")], [b("← Назад", "tk")]])
+        if data.startswith("tk:add:"):
+            kind = data[7:]
+            self.tdrafts[uid] = {"kind": kind}
+            if kind == "channel":
+                self.wait[uid] = ("tk_chan",)
+                await cq.message.answer("Пришли @username канала, ссылку t.me/... или перешли сообщение из него. "
+                                        "Бот должен быть админом канала — иначе он не проверит подписку. /cancel — отмена.")
+            else:
+                self.wait[uid] = ("tk_url",)
+                await cq.message.answer(("Ссылка на бота-партнёра (можно с реф-параметром), например "
+                                         "https://t.me/partner_bot?start=zv" if kind == "bot" else
+                                         "Пришли ссылку (https://...)") + " /cancel — отмена.")
+            return None
+        if data == "tk:ref":
+            self.wait[uid] = ("tk_ref",)
+            await cq.message.answer("Сколько ✨ давать за приглашённого друга (засчитывается, когда друг выполнил "
+                                    "первое задание)? 0 — выключить. /cancel — отмена.")
+            return None
+        if data == "tk:adj":
+            self.wait[uid] = ("tk_adj",)
+            await cq.message.answer("Напиши id человека и сколько начислить, например <code>123456789 100</code> "
+                                    "(со знаком минус — списать). /cancel — отмена.", parse_mode="HTML")
+            return None
+        if data == "tk:shop":
+            return await self.screen_shop_admin()
+        if data.startswith("tk:sdel:"):
+            await db.run("UPDATE shop SET active = 0 WHERE id = ?", (int(data[8:]),))
+            return await self.screen_shop_admin()
+        if data.startswith("tk:sg:"):
+            return await self.screen_catalog(int(data[6:]), pick="tk:sgp", nav_to="tk:sg", back="tk:shop", exclude=set())
+        if data.startswith("tk:sgp:"):
+            g = next((x for x in await self.d.catalog() if x["id"] == data[7:]), None)
+            if not g:
+                return await self.screen_shop_admin()
+            self.tdrafts[uid] = {"kind": "gift", "gift": g, "title": f"{g['emoji']} Подарок {g['price']}★"}
+            self.wait[uid] = ("tk_price",)
+            await cq.message.answer(f"Сколько ✨ стоит {g['emoji']} (релееру он обойдётся в {g['price']}★)? /cancel — "
+                                    "отмена.")
+            return None
+        if data == "tk:sn":
+            return await self.screen_shop_nft(uid)
+        if data.startswith("tk:snp:"):
+            nfts = (self.tdrafts.get(uid) or {}).get("nfts") or []
+            i = int(data[7:])
+            if not 0 <= i < len(nfts):
+                return await self.screen_shop_admin()
+            self.tdrafts[uid] = {"kind": "nft", "item": nfts[i], "title": f"💎 {nfts[i]['title']}"}
+            self.wait[uid] = ("tk_price",)
+            await cq.message.answer(f"Сколько ✨ стоит {esc(nfts[i]['title'])}? /cancel — отмена.", parse_mode="HTML")
+            return None
+        return await self.screen_tasks_admin()
+
+    async def on_tk_input(self, message: Message, kind: str):
+        uid = message.from_user.id
+        raw = (message.text or "").strip()
+        d = self.tdrafts.get(uid) or {}
+
+        def number(lo: int = 0) -> int:
+            if not re.fullmatch(r"\d{1,9}", raw) or int(raw) < lo:
+                raise ApiError("invalid", "Нужно целое число" + (f" от {lo}" if lo else ""))
+            return int(raw)
+
+        if kind == "tk_ref":
+            await self.t.save_cfg(ref_reward=number())
+        elif kind == "tk_adj":
+            m = re.fullmatch(r"(\d{3,20})\s+([+-]?\d{1,9})", raw)
+            if not m:
+                raise ApiError("invalid", "Формат: id сумма, например 123456789 100")
+            bal = await self.t.adjust(int(m.group(1)), int(m.group(2)), f"admin:{uid}")
+            await message.answer(f"✅ Готово. Баланс теперь: {bal} ✨")
+        elif kind == "tk_chan":
+            c = await self.resolve_chat(message, need_admin=True)
+            url = f"https://t.me/{c['username']}" if c.get("username") else c.get("url")
+            if not url:
+                raise ApiError("invalid", "У закрытого канала нет ссылки-приглашения — дай боту право приглашать "
+                                          "пользователей и пришли канал ещё раз")
+            d.update(url=url, chat_id=c["id"], title=f"Подписаться на {c['title']}"[:60])
+            self.tdrafts[uid] = d
+            self.wait[uid] = ("tk_reward",)
+            await message.answer(f"Канал: {esc(c['title'])}. Сколько ✨ за подписку?", parse_mode="HTML")
+            return None
+        elif kind == "tk_url":
+            if not re.match(r"^(https?://|tg://)\S+$", raw):
+                raise ApiError("invalid", "Нужна ссылка вида https://...")
+            d["url"] = raw
+            self.wait[uid] = ("tk_title",)
+            await message.answer("Как назвать задание? Например «Запусти Boinkers» (до 60 символов).")
+            return None
+        elif kind == "tk_title":
+            if not raw:
+                raise ApiError("invalid", "Напиши название")
+            d["title"] = raw[:60]
+            self.wait[uid] = ("tk_reward",)
+            await message.answer("Сколько ✨ за выполнение?")
+            return None
+        elif kind == "tk_reward":
+            await self.t.add_task(d["kind"], d["title"], d["url"], number(1), chat_id=d.get("chat_id"))
+            self.tdrafts.pop(uid, None)
+        elif kind == "tk_price":
+            if d.get("kind") == "nft":
+                await self.t.add_item("nft", d["title"], number(1), item=d["item"])
+            else:
+                await self.t.add_item("gift", d["title"], number(1), gift=d["gift"])
+            self.tdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            return await self.screen_shop_admin()
+        self.wait.pop(uid, None)
+        return await self.screen_tasks_admin()
+
     # ---------- кнопки ----------
 
     async def show(self, cq: CallbackQuery, screen) -> None:
@@ -846,8 +1045,9 @@ class Admin:
         data = cq.data or ""
         uid = cq.from_user.id
         note = None
-        if data == "ga" or data.startswith("ga:") or data == "rf" or data.startswith("rf:"):
-            screen = await (self.on_ga_button(cq, data) if data.startswith("ga") else self.on_rf_button(cq, data))
+        if data.split(":")[0] in ("ga", "rf", "tk"):
+            handler = {"ga": self.on_ga_button, "rf": self.on_rf_button, "tk": self.on_tk_button}[data.split(":")[0]]
+            screen = await handler(cq, data)
             if screen is None:
                 await cq.answer()
                 return
@@ -965,9 +1165,12 @@ class Admin:
         if not what:
             return
         try:
-            if what[0].startswith("rf_"):
-                text, markup = await self.on_rf_input(message, what[0])
-                await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+            if what[0].startswith(("rf_", "tk_")):
+                screen = await (self.on_rf_input(message, what[0]) if what[0].startswith("rf_")
+                                else self.on_tk_input(message, what[0]))
+                if screen:
+                    await message.answer(screen[0], reply_markup=screen[1], parse_mode="HTML",
+                                         disable_web_page_preview=True)
                 return
             if what[0] == "ga_link":
                 await self.on_link(message)
@@ -1051,6 +1254,7 @@ class Admin:
             self.wait.pop(message.from_user.id, None)
             self.drafts.pop(message.from_user.id, None)
             self.rdrafts.pop(message.from_user.id, None)
+            self.tdrafts.pop(message.from_user.id, None)
             text, markup = await self.screen_main()
             await message.answer("Отменил.")
             await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)

@@ -399,3 +399,19 @@ def test_video_post_and_results_in_caption(env):
     chat, text, kw = env.bot.sent[0]
     assert kw["video"] == "BAACvid" and kw["supports_streaming"] is True and "photo" not in kw
     assert env.bot.edits[-1].startswith(r["post_html"]) and "🏁 <b>Итоги</b>" in env.bot.edits[-1]
+
+
+def test_button_opens_bot_and_join_in_dm(env):
+    env.r.username = "zvezdych_bot"
+
+    async def go():
+        r = await env.r.publish(draft(), 1)
+        a = await env.r.join_text(r["id"], user(3))
+        b = await env.r.join_text(r["id"], user(3))
+        await env.r.flush_counts()
+        return r, a, b
+    r, a, b = run(go())
+    kb = env.bot.sent[0][2]["reply_markup"]["inline_keyboard"]
+    assert kb == [[{"text": "🎉 Участвовать (0)", "url": f"https://t.me/zvezdych_bot?start=rf{r['id']}"}]]
+    assert "Ты участвуешь в розыгрыше" in a and "https://t.me/zv/" in a and "уже участвуешь" in b
+    assert env.bot.markups[-1]["inline_keyboard"][0][0]["text"] == "🎉 Участвовать (1)"

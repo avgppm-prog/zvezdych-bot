@@ -15,6 +15,7 @@ from .gifter import gifter
 from .giveaways import Giveaways
 from .checkpage import Telegraph
 from .raffles import Raffles
+from .tasks import Tasks
 
 log = logging.getLogger("zvezdych")
 
@@ -92,10 +93,11 @@ def group_router(drops: ChatDrops, bot: Bot) -> Router:
 
 async def setup_commands(bot: Bot) -> None:
     try:
-        await bot.set_my_commands([BotCommand(command="start", description="Что это за бот")])
+        await bot.set_my_commands([BotCommand(command="start", description="Задания, баланс и подарки")])
         for uid in config.OWNER_IDS:
             await bot.set_my_commands([
-                BotCommand(command="admin", description="Настройки чат-дропа"),
+                BotCommand(command="admin", description="Админка"),
+                BotCommand(command="tasks", description="Задания и баланс (как видят участники)"),
                 BotCommand(command="droppost", description="Текст поста о выигрыше"),
                 BotCommand(command="dropbutton", description="Текст кнопки под постом"),
                 BotCommand(command="cancel", description="Отменить ввод"),
@@ -119,6 +121,17 @@ async def main() -> None:
     await drops.load()
     giveaways = Giveaways(db, Notifier(bot))
     raffles = Raffles(db, bot, giveaways, Notifier(bot), Telegraph(db))
+    bot_username = (await bot.me()).username
+    raffles.username = bot_username                     # кнопка «Участвовать» ведёт в бота через /start
+    tasks = Tasks(db, bot, giveaways, Notifier(bot), chat_id=drops._chat_id)
+    tasks.username = bot_username
+    tasks.owner_ids = lambda: config.OWNER_IDS
+    await tasks.load()
+
+    async def after_join(message: Message) -> None:     # после участия в розыгрыше - меню заданий
+        await tasks.touch(message.from_user)
+        await tasks.send_home(message)
+    raffles.after_join = after_join
     if config.CHAT and not drops._chat_id():
         try:
             chat = await bot.get_chat(int(config.CHAT) if config.CHAT.lstrip("-").isdigit() else config.CHAT)
@@ -128,8 +141,9 @@ async def main() -> None:
 
     dp = Dispatcher()
     dp.include_router(drops.router())                    # /droppost, /dropbutton
-    dp.include_router(raffles.router())                  # кнопка «Участвовать» - для всех
-    dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS, raffles).router())
+    dp.include_router(raffles.router())                  # /start rf<id> - участие в розыгрыше, для всех
+    dp.include_router(tasks.router(lambda uid: uid in config.OWNER_IDS))   # /start, задания, обмен - для всех
+    dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS, raffles, tasks).router())
     dp.include_router(group_router(drops, bot))
 
     sender = asyncio.create_task(drops.run())
