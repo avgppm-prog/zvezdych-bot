@@ -64,8 +64,18 @@ def nft_link(item: dict) -> str:
     return f'<a href="https://t.me/nft/{esc(item["slug"])}">{esc(item["title"])}</a>'
 
 
+def custom_items(r: dict) -> list[str]:
+    items = r.get("items")
+    return items if isinstance(items, list) else json.loads(items or "[]")
+
+
 def prize_text(r: dict) -> str:
     """Подпись приза для поста."""
+    if r.get("prize_kind") == "custom":
+        items = custom_items(r)
+        if len(items) > 1:
+            return "🎁 Призы:\n" + "\n".join(f"{place(i)} {esc(t)}" for i, t in enumerate(items, 1))
+        return f"🎁 Приз: {esc(items[0] if items else '')}" + (" каждому" if r.get("winners", 1) > 1 else "")
     if r.get("prize_kind") == "nft":
         items = r["items"] if isinstance(r.get("items"), list) else json.loads(r.get("items") or "[]")
         return "🎁 Призы:\n" + "\n".join(f"{place(i)} {nft_link(it)}" for i, it in enumerate(items, 1))
@@ -208,12 +218,16 @@ class Raffles:
     def label(d: dict) -> str:
         if d.get("prize_kind") == "nft":
             return "💎 НФТ"
+        if d.get("prize_kind") == "custom":
+            items = d.get("items") or []
+            return (items[0] if len(items) == 1 else "✍️ свой приз")[:100]
         g = d["gift"]
         return f"{g['emoji']} {g['price']}★" if g else "—"
 
     def _prize_row(self, d: dict) -> dict:
-        nft = d.get("prize_kind") == "nft"
-        return {"winners": len(d.get("items") or []) if nft else int(d["winners"]), "prize_kind": d.get("prize_kind"),
+        per_place = d.get("prize_kind") == "nft" or (d.get("prize_kind") == "custom" and len(d.get("items") or []) > 1)
+        return {"winners": len(d.get("items") or []) if per_place else int(d["winners"]),
+                "prize_kind": d.get("prize_kind"),
                 "items": d.get("items") or [], "label": self.label(d)}
 
     async def reserved(self) -> set[str]:
@@ -251,6 +265,9 @@ class Raffles:
             busy = await self.reserved() & {it["slug"] for it in items}
             if busy:
                 raise ApiError("busy", "Часть НФТ уже стоит призом в другом розыгрыше")
+        elif d.get("prize_kind") == "custom":
+            if not [t for t in d.get("items") or [] if t.strip()]:
+                raise ApiError("no_gift", "Напиши свой приз")
         elif not d.get("gift"):
             raise ApiError("no_gift", "Выбери приз")
         row = self._prize_row(d)
@@ -259,7 +276,7 @@ class Raffles:
         ends_at = self.ends_at(d)
         seed = secrets.token_hex(32)
         commit = sha(seed)
-        g = d.get("gift") or {"id": "nft", "price": 0}
+        g = d.get("gift") if d.get("prize_kind", "gift") == "gift" else {"id": d["prize_kind"], "price": 0}
         body = dr.render_html(d["text"], {}) + footer(row, ends_at, commit)
         async with self.db.tx() as tx:
             cur = await tx.run(
@@ -268,8 +285,9 @@ class Raffles:
                 "commit_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?)",
                 (int(time.time()), owner_id, d["chat"]["id"], d["chat"].get("title"), d["chat"].get("username"), body,
                  d.get("photo"), d["button"], row["winners"], str(g["id"]), self.label(d), int(g["price"]), ends_at,
-                 json.dumps(d["required"], ensure_ascii=False), "nft" if nft else "gift",
-                 json.dumps(d["items"], ensure_ascii=False) if nft else None, seed, commit))
+                 json.dumps(d["required"], ensure_ascii=False), d.get("prize_kind") or "gift",
+                 json.dumps(d["items"], ensure_ascii=False) if d.get("prize_kind") in ("nft", "custom") else None,
+                 seed, commit))
             rid = cur.lastrowid
         r = await self.get(rid)
         try:
@@ -385,7 +403,8 @@ class Raffles:
                                         (rid,))
             ids = [m["user_id"] for m in members]
             lh = list_hash(ids)
-            need = r["winners"] + max(5, r["winners"])            # победители + запасные
+            custom = r["prize_kind"] == "custom"
+            need = r["winners"] if custom else r["winners"] + max(5, r["winners"])   # победители + запасные
             has_subs = bool(json.loads(r["required"] or "[]"))
             left = list(range(len(members)))
             picks, picked, k = [], [], 0
@@ -398,12 +417,13 @@ class Raffles:
                     picked.append({"user_id": m["user_id"], "username": m["username"], "name": m["name"],
                                    "msg_id": None})
                 k += 1
-            log_json = json.dumps({"list_hash": lh, "picks": picks})
+            log_json = json.dumps({"list_hash": lh, "picks": picks, "winners": picked if custom else None},
+                                  ensure_ascii=False)
             await self.db.run("UPDATE raffles SET draw_log = ?, members_n = ? WHERE id = ?",
                               (log_json, len(members), rid))
             r = await self.get(rid)
             await self._edit_post(r, "\n\n⏳ <b>Подводим итоги…</b>")
-            if not picked:
+            if not picked or custom:            # свой приз выдаёт организатор - итоги сразу
                 await self.on_finished(rid, force=True)
                 return await self.get(rid)
             items = json.loads(r["items"] or "null") if r["prize_kind"] == "nft" else None
@@ -458,6 +478,9 @@ class Raffles:
 
     async def results(self, rid: int) -> list[dict]:
         """Кто получил приз, по порядку выдачи: user_id, username, name, item (slug НФТ), status."""
+        r = await self.get(rid)
+        if r and r["prize_kind"] == "custom":
+            return json.loads(r["draw_log"] or "{}").get("winners") or []
         return await self.db.all(
             "SELECT u.user_id, u.username, u.name, u.item, u.status, MIN(u.pos) pos FROM giveaway_users u "
             "JOIN giveaways g ON g.id = u.giveaway_id WHERE g.post_key = ? AND u.status IN ('sent', 'unclear') "
@@ -466,15 +489,20 @@ class Raffles:
     def _results_block(self, r: dict, winners: list[dict], limit: int) -> str:
         """Итоги внизу поста; не влезают целиком - сколько влезет и «остальные - по ссылке»."""
         items = {it["slug"]: it for it in json.loads(r["items"] or "[]")} if r["prize_kind"] == "nft" else {}
+        custom = custom_items(r) if r["prize_kind"] == "custom" else []
         head = f"\n\n🏁 <b>Итоги</b> · участников: {r['members_n']}"
         if not winners:
             return head + "\nПобедителей нет — участников не было." if not r["members_n"] else \
                 head + "\nПризы выдать не удалось — организатор разберётся."
         lines = []
         for i, w in enumerate(winners, 1):
-            prize = nft_link(items[w["item"]]) if w.get("item") in items else esc(r["label"])
+            if custom:
+                prize = esc(custom[i - 1] if len(custom) > 1 else custom[0])
+            else:
+                prize = nft_link(items[w["item"]]) if w.get("item") in items else esc(r["label"])
             lines.append(f"{place(i)} {mention(w)} — {prize}")
-        tail = "\n🎁 Призы отправлены. Поздравляем!"
+        tail = "\n🎁 Организатор свяжется с победителями. Поздравляем!" if custom else \
+            "\n🎁 Призы отправлены. Поздравляем!"
         base = tg_len(r["post_html"])
         for n in range(len(lines), -1, -1):
             more = f"\n…и ещё {len(lines) - n} — все победители по кнопке «Проверить результаты»" \
@@ -500,8 +528,15 @@ class Raffles:
         if not block or not await self._edit_post(r, block):
             # пост удалён или итоги не влезают - отдельным сообщением ответом на пост
             await self._reply(r, self._results_block({**r, "post_html": ""}, winners, 4096).strip())
-        await self._dm(r, f"🏁 Итоги розыгрыша #{rid} опубликованы. Победителей: {len(winners)}."
-                          + (f"\nПроверка: {r['check_url']}" if r.get("check_url") else ""))
+        msg = f"🏁 Итоги розыгрыша #{rid} опубликованы. Победителей: {len(winners)}."
+        if r["prize_kind"] == "custom" and winners:
+            custom = custom_items(r)
+            msg += "\n\n✍️ Приз выдаёшь сам — напиши победителям:\n" + "\n".join(
+                f"{place(i)} {mention(w)} (id <code>{w['user_id']}</code>) — "
+                f"{esc(custom[i - 1] if len(custom) > 1 else custom[0])}" for i, w in enumerate(winners, 1))
+        if r.get("check_url"):
+            msg += f"\nПроверка: {r['check_url']}"
+        await self._dm(r, msg)
 
     async def check_page(self, r: dict, winners: list[dict]) -> str:
         """Страница проверки: ключ, хэши, правило, ход жеребьёвки, кто получил, все участники."""
@@ -528,15 +563,20 @@ class Raffles:
             if not st["ok"]:
                 res = "не подписан на каналы — выбыл"
             elif uid in got:
-                res = "🏆 получил приз"
+                res = "🏆 победитель" if r["prize_kind"] == "custom" else "🏆 получил приз"
             elif uid in status and status[uid]["status"] == "failed":
                 res = "пропущен: " + (status[uid]["error"] or "приз не выдался")
             else:
                 res = "запасной"
             steps.append(f"шаг {st['k']}: №{st['n']} (id {uid}) — {res}")
         link = post_link(r["chat_id"], r["chat_username"], r["message_id"])
-        prize_lines = [f"{place(i)} {who(w)} (id {w['user_id']}, №{num.get(w['user_id'], '?')})"
-                       + (f" — {items[w['item']]['title']}" if w.get("item") in items else f" — {r['label']}")
+        custom = custom_items(r) if r["prize_kind"] == "custom" else []
+
+        def prize_of(i: int, w: dict) -> str:
+            if custom:
+                return custom[i - 1] if len(custom) > 1 else custom[0]
+            return items[w["item"]]["title"] if w.get("item") in items else r["label"]
+        prize_lines = [f"{place(i)} {who(w)} (id {w['user_id']}, №{num.get(w['user_id'], '?')}) — {prize_of(i, w)}"
                        for i, w in enumerate(winners, 1)]
         head = [
             cp.p("Розыгрыш в ", cp.a(r["chat_title"] or "Telegram", link) if link else (r["chat_title"] or ""),

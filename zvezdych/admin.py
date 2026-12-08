@@ -467,7 +467,16 @@ class Admin:
         acc = await gifter.status()
         stars = acc.get("stars")
         nft = d.get("prize_kind") == "nft"
-        if nft:
+        if d.get("prize_kind") == "custom":
+            cost, items = 0, d["items"]
+            if len(items) > 1:
+                prize = "Свой приз по местам:\n" + "\n".join(f"  {rf.place(i)} {esc(t)}" for i, t in enumerate(items, 1))
+                winners = len(items)
+            else:
+                prize = f"Свой приз каждому: {esc(items[0])}"
+                winners = d["winners"]
+            prize += "\n✍️ Выдаёшь сам — после итогов пришлю список победителей"
+        elif nft:
             cost = sum(int(it.get("fee") or 0) for it in d["items"])
             prize = "Призы — НФТ по местам:\n" + "\n".join(f"  {rf.place(i)} {esc(it['title'])}"
                                                          for i, it in enumerate(d["items"], 1))
@@ -494,7 +503,7 @@ class Admin:
                  f"Кнопка: {esc(d['button'])}"]
         if stars is not None and cost > stars:
             lines.append("⚠️ На релеере пока не хватает звёзд на все призы — пополни до итогов.")
-        if acc.get("state") != "ready":
+        if acc.get("state") != "ready" and d.get("prize_kind") != "custom":
             lines.append("⚠️ Релеер не подключён — подарки выдавать будет некому.")
         rows = [[b("📍 Где публиковать", "rf:where"), b(f"🏆 Победителей: {winners}", "rf:n")],
                 [b("🎁 Приз", "rf:prize"),
@@ -511,9 +520,11 @@ class Admin:
             return await self.screen_raffles()
         text = ("🎁 <b>Приз</b>\n\n🧸 <b>Обычный подарок</b> — релеер покупает его за звёзды, каждому победителю "
                 "одинаковый.\n💎 <b>НФТ</b> — релеер передаёт свои коллекционные подарки: выбери их по порядку, "
-                "1-й выбранный — за 1-е место и так далее. Победителей столько же, сколько НФТ.")
+                "1-й выбранный — за 1-е место и так далее. Победителей столько же, сколько НФТ.\n"
+                "✍️ <b>Свой</b> — что угодно текстом (звёзды, TON, промокод…). Бот проведёт жеребьёвку и опубликует "
+                "итоги, а приз выдаёшь ты сам — список победителей придёт в личку.")
         return text, kb([[b("🧸 Обычный подарок", "rf:gifts:0")], [b("💎 НФТ с релеера", "rf:nft:0")],
-                         [b("← Назад", "rf:d")]])
+                         [b("✍️ Свой", "rf:custom")], [b("← Назад", "rf:d")]])
 
     async def screen_rnft(self, uid: int, page: int, refresh: bool = False):
         d = self.rdrafts.get(uid)
@@ -656,8 +667,15 @@ class Admin:
             text, markup = await self.screen_rdraft(uid)
             await cq.message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
             return None
-        if data == "rf:n" and d.get("prize_kind") == "nft":
-            await cq.answer("Победителей столько же, сколько выбрано НФТ — меняй в «🎁 Приз»", show_alert=True)
+        if data == "rf:n" and (d.get("prize_kind") == "nft" or (d.get("prize_kind") == "custom"
+                                                                 and len(d.get("items") or []) > 1)):
+            await cq.answer("Победителей столько же, сколько призов по местам — меняй в «🎁 Приз»", show_alert=True)
+            return None
+        if data == "rf:custom":
+            self.wait[uid] = ("rf_custom",)
+            await cq.message.answer("✍️ Напиши свой приз.\n\nОдной строкой — одинаковый приз каждому победителю "
+                                    "(например «100 ⭐»).\nНесколько строк — призы по местам: 1-я строка за 🥇, "
+                                    "2-я за 🥈… (победителей будет столько же, сколько строк).\n/cancel — отмена.")
             return None
         if data in ("rf:n", "rf:endset", "rf:btn", "rf:subadd"):
             kind, prompt = {
@@ -702,6 +720,8 @@ class Admin:
                     items.append(dict(nfts[i]))
                 d["items"] = items
                 d["prize_kind"] = "nft" if items else "gift"
+                if not items and not d.get("gift"):
+                    d["gift"] = await self.default_gift()
             return await self.screen_rnft(uid, d.get("_nft_page", 0))
         elif data == "rf:subs":
             return await self.screen_rsubs(uid)
@@ -764,6 +784,13 @@ class Admin:
                 d["winners"] = int(raw)
             elif kind == "rf_end":
                 d["ends_at"] = rf.parse_when(raw)
+            elif kind == "rf_custom":
+                items = [t.strip()[:100] for t in raw.splitlines() if t.strip()]
+                if not items:
+                    raise ApiError("invalid", "Напиши приз текстом")
+                if len(items) > rf.MAX_NFT:
+                    raise ApiError("invalid", f"Не больше {rf.MAX_NFT} мест")
+                d["prize_kind"], d["items"] = "custom", items
             elif kind == "rf_btn":
                 if not raw or len(raw) > 40:
                     raise ApiError("invalid", "От 1 до 40 символов")

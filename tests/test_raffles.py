@@ -336,3 +336,35 @@ def test_premium_fallback(env):
         return await env.r.publish(draft(text='<tg-emoji emoji-id="1">🎁</tg-emoji> Розыгрыш'), 1)
     r = run(go())
     assert "<tg-emoji" not in r["post_html"] and "🎁 Розыгрыш" in r["post_html"]
+
+
+def test_custom_prize_same_for_all(env):
+    async def go():
+        r = await joined(env, 6, prize_kind="custom", items=["100 ⭐ на баланс"], winners=2)
+        await env.r.draw(r["id"])
+        await settle(env)
+        return r, await env.r.get(r["id"])
+    r, r2 = run(go())
+    assert "🎁 Приз: 100 ⭐ на баланс каждому" in r["post_html"] and r["winners"] == 2
+    assert not env.g.sent and not env.ga.tasks                       # бот ничего не выдаёт сам
+    order = expected_order(r["seed"], list(range(1, 7)))[:2]
+    final = env.bot.edits[-1]
+    assert r2["status"] == "done" and "Организатор свяжется" in final and final.count("100 ⭐ на баланс") == 3
+    dm = env.n.dms[-1][1]
+    assert "Приз выдаёшь сам" in dm and all(f"<code>{u}</code>" in dm for u in order)
+    assert "🏆 победитель" in json.dumps(env.pages[0][1], ensure_ascii=False)
+
+
+def test_custom_prize_by_place(env):
+    async def go():
+        r = await joined(env, 4, prize_kind="custom", items=["1000 ⭐", "500 ⭐", "Промокод"], winners=1)
+        await env.r.draw(r["id"])
+        await settle(env)
+        return r
+    r = run(go())
+    assert r["winners"] == 3 and "🥇 1000 ⭐" in r["post_html"] and "🥉 Промокод" in r["post_html"]
+    order = expected_order(r["seed"], list(range(1, 5)))
+    final = env.bot.edits[-1][len(r["post_html"]):]
+    lines = [x for x in final.split("\n") if x.startswith(("🥇", "🥈", "🥉"))]
+    assert len(lines) == 3 and lines[0].endswith("— 1000 ⭐") and lines[2].endswith("— Промокод")
+    assert (f"@u{order[0]}" if order[0] % 2 else f"tg://user?id={order[0]}") in lines[0]
