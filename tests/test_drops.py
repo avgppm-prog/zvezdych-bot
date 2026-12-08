@@ -679,3 +679,17 @@ def test_admin_raffle_nft_picker(env, admin_mod, monkeypatch):
     assert "🥇 Cap #2" in labels and "🥈 Pepe #1 · 25★" in labels
     assert "Победителей: <b>2</b>" in screen[0] and "<b>25★</b>" in screen[0] and "🥇 Cap #2" in screen[0]
     assert [it["slug"] for it in published[0]["items"]] == ["B-2", "A-1"] and published[0]["prize_kind"] == "nft"
+
+
+def test_drop_post_with_video(env, fake_aiogram):
+    sent = []
+
+    class VideoBot(PostBot):
+        async def send_video(self, chat_id, video, caption=None, **kw):
+            sent.append((chat_id, video, caption))
+            return SimpleNamespace(message_id=1)
+
+    env.drops.bot = VideoBot()
+    run(env.drops.set_image("video:BAACvid"))
+    run(env.drops._send_post(-100, {"user_id": 5, "username": "D", "label": "💝 15★"}))
+    assert sent and sent[0][1] == "BAACvid" and "@D" in sent[0][2]

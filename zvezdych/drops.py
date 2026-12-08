@@ -35,7 +35,7 @@ DEFAULTS = {
     "hide_name": False,         # подарок без имени отправителя (аккаунта для призов)
     "gift_text": "⭐ Подарок от Звёздыча за активность в чате!",
     "admins_play": False,       # админы чата тоже участвуют (удобно проверить самому)
-    # пост в чат о выигрыше: фото (необязательно, file_id Telegram), текст с {user} и {gift}, кнопка-ссылка
+    # пост в чат о выигрыше: фото, видео или GIF (необязательно, file_id Telegram), текст с {user} и {gift}, кнопка-ссылка
     "post_image": "",
     "post_text": "⭐ {user} выиграл подарок {gift} за сообщение в нашем чате!\n\nОбщайся больше - Звёздыч раздаёт ещё!",
     "post_button": "",
@@ -475,7 +475,8 @@ class ChatDrops:
             if reply_to else {}
         img = self.cfg.get("post_image") or ""
         if img:
-            return await self.bot.send_photo(chat_id, img, caption=text, parse_mode="HTML", reply_markup=kb, **rp)
+            from . import media
+            return await media.send(self.bot, chat_id, img, text, parse_mode="HTML", reply_markup=kb, **rp)
         return await self.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb,
                                            disable_web_page_preview=True, **rp)
 
@@ -534,7 +535,7 @@ class ChatDrops:
         return {"ok": True, "plain": self._has_premium() and not premium, "pin_error": await self._pin(chat_id, msg)}
 
     async def set_image(self, file_id: str) -> None:
-        """Фото поста - file_id фото, которое владелец прислал боту."""
+        """Фото, видео или GIF поста (см. media.py) - то, что владелец прислал боту."""
         self.cfg = clean_settings({**self.cfg, "post_image": file_id})
         await self.db.set_setting(SETTING, self.cfg)
 

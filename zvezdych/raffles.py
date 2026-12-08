@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import drops as dr
 from . import giveaways as gw
+from . import media
 from .errors import ApiError
 
 log = logging.getLogger(__name__)
@@ -196,9 +197,8 @@ class Raffles:
         """Пост; премиум-эмодзи не прошли (у владельца бота нет Premium) - отправляем без них."""
         for text in (body, TAGS_PREMIUM.sub("", body)):
             try:
-                if photo:
-                    msg = await self.bot.send_photo(chat_id, photo, caption=text, parse_mode="HTML",
-                                                    reply_markup=markup)
+                if photo:           # фото, видео или GIF
+                    msg = await media.send(self.bot, chat_id, photo, text, parse_mode="HTML", reply_markup=markup)
                 else:
                     msg = await self.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup,
                                                       disable_web_page_preview=True)

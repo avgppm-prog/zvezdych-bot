@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import drops as dr
 from . import giveaways as gw
+from . import media
 from . import raffles as rf
 from .errors import ApiError
 from .gifter import gifter
@@ -234,15 +235,15 @@ class Admin:
                else "нет (нужны и текст, и ссылка)")
         text = ("📝 <b>Пост в чат о выигрыше</b>\n\n"
                 f"<blockquote>{esc(dr.plain_text(c['post_text']))}</blockquote>\n"
-                f"Кнопка: {btn}\nФото: {'есть' if c['post_image'] else 'нет'}\n\n"
+                f"Кнопка: {btn}\nМедиа: {media.name(c['post_image'])}\n\n"
                 "Поменять текст: <code>/droppost текст</code> — {user} победитель, {gift} подарок, "
                 "{prize} подарок с ценой. Премиум-эмодзи и жирный сохранятся.\n"
                 "Текст кнопки: <code>/dropbutton текст</code>")
         rows = [[b(("✅ " if c[k] else "▫️ ") + label, f"t:{k}:post")] for k, label in FLAGS_POST.items()]
         rows += [[b("👁 Показать пост", "post:prev")],
-                 [b("🔗 Ссылка кнопки", "n:post_url"), b("🖼 Фото", "post:img")]]
+                 [b("🔗 Ссылка кнопки", "n:post_url"), b("🖼 Фото / видео", "post:img")]]
         if c["post_image"]:
-            rows.append([b("🗑 Убрать фото", "post:noimg")])
+            rows.append([b(f"🗑 Убрать {media.name(c['post_image'])}", "post:noimg")])
         rows.append([b("← Назад", "m")])
         return text, kb(rows)
 
@@ -492,7 +493,7 @@ class Admin:
         subs = ", ".join(("@" + c["username"]) if c.get("username") else esc(c.get("title")) for c in d["required"])
         lines = ["🎲 <b>Новый розыгрыш</b>", "",
                  f"<blockquote>{esc(text[:400] + ('…' if len(text) > 400 else ''))}</blockquote>",
-                 f"Фото: {'есть' if d.get('photo') else 'нет'}",
+                 f"Медиа: {media.name(d.get('photo'))}",
                  "Где: " + (f"<b>{esc(d['chat']['title'] or d['chat']['id'])}</b>" if d["chat"]
                             else "⚠️ не выбрано"),
                  f"Победителей: <b>{winners}</b>",
@@ -510,6 +511,7 @@ class Admin:
                  b("⏰ " + (rf.end_preset_text(rf.ENDS[d["end_i"]]) if not d.get("ends_at") else "своё время"),
                    "rf:end")],
                 [b("🕒 Точное время", "rf:endset"), b(f"📢 Подписка ({len(d['required'])})", "rf:subs")],
+                [b("🖼 Фото / видео", "rf:media")] + ([b("🗑 Убрать медиа", "rf:nomedia")] if d.get("photo") else []),
                 [b("🔘 Текст кнопки", "rf:btn"), b("👁 Предпросмотр", "rf:prev")],
                 [b("✅ Опубликовать", "rf:go"), b("✖️ Отмена", "rf:x")]]
         return "\n".join(lines), kb(rows)
@@ -625,7 +627,8 @@ class Admin:
             return await self.screen_raffles()
         if data == "rf:new":
             self.wait[uid] = ("rf_text",)
-            await cq.message.answer("Пришли текст поста розыгрыша — можно фото с подписью, жирный, ссылки и "
+            await cq.message.answer("Пришли текст поста розыгрыша — можно фото, видео или GIF с подписью, жирный, "
+                                    "ссылки и "
                                     "премиум-эмодзи. Число победителей, приз и время итогов бот допишет сам. "
                                     "/cancel — отмена.")
             return None
@@ -677,6 +680,14 @@ class Admin:
                                     "(например «100 ⭐»).\nНесколько строк — призы по местам: 1-я строка за 🥇, "
                                     "2-я за 🥈… (победителей будет столько же, сколько строк).\n/cancel — отмена.")
             return None
+        if data == "rf:media":
+            self.wait[uid] = ("rf_media",)
+            await cq.message.answer("Пришли фото, видео или GIF для поста розыгрыша (видео можно и файлом). "
+                                    "/cancel — отмена.")
+            return None
+        if data == "rf:nomedia":
+            d["photo"] = None
+            return await self.screen_rdraft(uid)
         if data in ("rf:n", "rf:endset", "rf:btn", "rf:subadd"):
             kind, prompt = {
                 "rf:n": ("rf_n", f"Сколько победителей? (1–{rf.MAX_WINNERS})"),
@@ -762,15 +773,16 @@ class Admin:
             ents = (message.entities if message.text is not None else message.caption_entities) or []
             tpl = dr.entities_to_template(text, ents).strip()
             if not dr.plain_text(tpl).strip():
-                raise ApiError("invalid", "Нужен текст поста (можно фото с подписью)")
-            if len(dr.plain_text(tpl)) > (900 if message.photo else 3500):
-                raise ApiError("invalid", "Слишком длинный текст" + (" для подписи к фото (до 900 символов)"
-                                                                     if message.photo else ""))
+                raise ApiError("invalid", "Нужен текст поста (можно фото, видео или GIF с подписью)")
+            m = media.from_message(message)
+            if len(dr.plain_text(tpl)) > (900 if m else 3500):
+                raise ApiError("invalid", "Слишком длинный текст" + (" для подписи к фото/видео (до 900 символов)"
+                                                                     if m else ""))
             chat = None
             if self.d._chat_id():
                 c = self.d.chat
                 chat = {"id": c["id"], "title": c.get("title"), "username": c.get("username"), "type": "supergroup"}
-            self.rdrafts[uid] = {"text": tpl, "photo": message.photo[-1].file_id if message.photo else None,
+            self.rdrafts[uid] = {"text": tpl, "photo": m,
                                  "chat": chat, "winners": 1, "gift": await self.default_gift(),
                                  "prize_kind": "gift", "items": [],
                                  "end_i": rf.DEFAULT_END, "ends_at": None, "required": [], "button": "🎉 Участвовать"}
@@ -784,6 +796,14 @@ class Admin:
                 d["winners"] = int(raw)
             elif kind == "rf_end":
                 d["ends_at"] = rf.parse_when(raw)
+            elif kind == "rf_media":
+                m = media.from_message(message)
+                if not m:
+                    raise ApiError("invalid", "Пришли фото, видео или GIF")
+                if len(dr.plain_text(d["text"])) > 900:
+                    raise ApiError("invalid", "Текст поста длиннее 900 символов — с фото/видео Telegram его не "
+                                              "пропустит. Сократи текст (новый розыгрыш) или оставь без медиа")
+                d["photo"] = m
             elif kind == "rf_custom":
                 items = [t.strip()[:100] for t in raw.splitlines() if t.strip()]
                 if not items:
@@ -899,7 +919,7 @@ class Admin:
             return
         elif data == "post:img":
             self.wait[uid] = ("photo",)
-            await cq.message.answer("Пришли фото для поста о выигрыше. /cancel — отмена.")
+            await cq.message.answer("Пришли фото, видео или GIF для поста о выигрыше. /cancel — отмена.")
             await cq.answer()
             return
         elif data == "post:noimg":
@@ -962,12 +982,13 @@ class Admin:
                 self.wait.pop(uid, None)
                 text, markup = await self.screen_draft(uid)
             elif what[0] == "photo":
-                if not message.photo:
-                    await message.answer("Нужна именно фотография (не файлом). /cancel — отмена.")
+                m = media.from_message(message)
+                if not m:
+                    await message.answer("Пришли фото, видео или GIF. /cancel — отмена.")
                     return
-                await self.d.set_image(message.photo[-1].file_id)
+                await self.d.set_image(m)
                 self.wait.pop(uid, None)
-                await message.answer("✅ Фото сохранено")
+                await message.answer(f"✅ {media.name(m).capitalize()} сохранено")
                 text, markup = await self.screen_post()
             elif what[0] == "chance":
                 text_in = (message.text or "").strip()

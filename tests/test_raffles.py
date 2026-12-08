@@ -44,6 +44,12 @@ class Bot:
     async def send_photo(self, chat_id, photo, caption=None, **kw):
         return await self.send_message(chat_id, caption, photo=photo, **kw)
 
+    async def send_video(self, chat_id, video, caption=None, **kw):
+        return await self.send_message(chat_id, caption, video=video, **kw)
+
+    async def send_animation(self, chat_id, animation, caption=None, **kw):
+        return await self.send_message(chat_id, caption, animation=animation, **kw)
+
     async def edit_message_text(self, text, **kw):
         self.edits.append(text)
         self.markups.append(kw.get("reply_markup"))
@@ -368,3 +374,30 @@ def test_custom_prize_by_place(env):
     lines = [x for x in final.split("\n") if x.startswith(("🥇", "🥈", "🥉"))]
     assert len(lines) == 3 and lines[0].endswith("— 1000 ⭐") and lines[2].endswith("— Промокод")
     assert (f"@u{order[0]}" if order[0] % 2 else f"tg://user?id={order[0]}") in lines[0]
+
+
+def test_media_helpers():
+    from zvezdych import media
+    ns = SimpleNamespace
+    assert media.from_message(ns(photo=[ns(file_id="s"), ns(file_id="big")])) == "big"
+    assert media.from_message(ns(photo=None, animation=ns(file_id="g"), video=None, document=ns(mime_type="video/mp4",
+                                                                                            file_id="g"))) == "animation:g"
+    assert media.from_message(ns(photo=None, animation=None, video=ns(file_id="v"))) == "video:v"
+    assert media.from_message(ns(photo=None, animation=None, video=None,
+                                 document=ns(mime_type="video/quicktime", file_id="f"))) == "video:f"
+    assert media.from_message(ns(photo=None, animation=None, video=None, document=ns(mime_type="application/pdf",
+                                                                                   file_id="p"))) is None
+    assert media.split("AgAC") == ("photo", "AgAC") and media.split("video:BA") == ("video", "BA")
+    assert media.name("animation:x") == "GIF" and media.name(None) == "нет"
+
+
+def test_video_post_and_results_in_caption(env):
+    async def go():
+        r = await joined(env, 3, winners=1, photo="video:BAACvid")
+        await env.r.draw(r["id"])
+        await settle(env)
+        return r
+    r = run(go())
+    chat, text, kw = env.bot.sent[0]
+    assert kw["video"] == "BAACvid" and kw["supports_streaming"] is True and "photo" not in kw
+    assert env.bot.edits[-1].startswith(r["post_html"]) and "🏁 <b>Итоги</b>" in env.bot.edits[-1]
