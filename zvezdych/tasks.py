@@ -29,6 +29,8 @@ DEFAULTS = {"ref_reward": 50,
             "ref_min": {"nft": 0, "gifts": 0, "rating": None},
             # бонусы: [{"kind": nft|gifts|rating, "min": N, "reward": X}] - даётся наибольшая подходящая награда
             "ref_bonus": [],
+            # обязательная подписка на вход в бота (меню, задания, магазин); на розыгрыши не действует
+            "gate": [],
             # текст, который подставляется при «Отправить другу» (ссылка добавится сама)
             "ref_text": "🎁 Раздают БЕСПЛАТНЫЕ подарки Telegram — мишки, звёзды и даже НФТ! 🧸💎\n"
                         "Я уже забираю — выполняй простые задания и меняй баллы на подарки. "
@@ -112,6 +114,7 @@ class Tasks:
         self.opened: dict[tuple[int, int], float] = {}   # (user, task) -> когда открыл задание
         self.username: str | None = None
         self.owner_ids = lambda: []
+        self.gate_ok: dict[int, float] = {}      # кто недавно прошёл обязательную подписку (не дёргаем Telegram)
         giveaways.hooks.append(self.on_delivered)
 
     async def load(self) -> None:
@@ -157,6 +160,42 @@ class Tasks:
             delta = max(delta, -row["balance"])
             await self.credit(tx, uid, delta, reason)
         return await self.balance(uid)
+
+    # ---------- обязательная подписка ----------
+
+    async def gate_missing(self, uid: int, fresh: bool = False) -> list[dict]:
+        """Каналы обязательной подписки, на которые человек не подписан. Владельцев не проверяем."""
+        channels = self.cfg.get("gate") or []
+        if not channels or uid in set(self.owner_ids()):
+            return []
+        if not fresh and time.time() - self.gate_ok.get(uid, 0) < 600:
+            return []
+        missing = []
+        for ch in channels:
+            try:
+                m = await self.bot.get_chat_member(ch["id"], uid)
+                status = getattr(m.status, "value", m.status)
+                ok = status in MEMBER_OK or (status == "restricted" and getattr(m, "is_member", False))
+            except Exception as e:  # noqa: BLE001 - бот не видит канал: не запираем людей из-за настройки
+                log.warning("gate %s: %s", ch.get("id"), type(e).__name__)
+                ok = True
+            if not ok:
+                missing.append(ch)
+        if missing:
+            self.gate_ok.pop(uid, None)
+        else:
+            self.gate_ok[uid] = time.time()
+        return missing
+
+    def gate_screen(self, missing: list[dict]):
+        text = ("🔒 <b>Чтобы пользоваться ботом, подпишись на " + ("канал" if len(missing) == 1 else "каналы")
+                + ":</b>\n\n" + "\n".join(f"• {esc(c.get('title') or c.get('username'))}" for c in missing)
+                + "\n\nПотом нажми «✅ Я подписался».")
+        rows = [[{"text": f"📢 {c.get('title') or c.get('username')}",
+                  "url": c.get("url") or f"https://t.me/{c.get('username')}"}] for c in missing
+                if c.get("url") or c.get("username")]
+        rows.append([{"text": "✅ Я подписался", "callback_data": "u:g"}])
+        return text, self._kb(rows)
 
     # ---------- задания ----------
 
@@ -470,7 +509,19 @@ class Tasks:
         data, user = cq.data, cq.from_user
         await self.touch(user)
         note, alert = None, False
-        if data == "u:h":
+        missing = await self.gate_missing(user.id, fresh=data == "u:g")
+        if missing:
+            screen = self.gate_screen(missing)
+            if data == "u:g":
+                note, alert = "Подписка не найдена — подпишись и нажми ещё раз", True
+            data = "-"
+        elif data == "u:g":
+            note = "✅ Спасибо за подписку!"
+            screen = await self.screen_home(user)
+            data = "-"
+        if data == "-":
+            pass
+        elif data == "u:h":
             screen = await self.screen_home(user)
         elif data == "u:t":
             screen = await self.screen_tasks(user)
@@ -520,7 +571,8 @@ class Tasks:
         await cq.answer(note, show_alert=alert)
 
     async def send_home(self, message) -> None:
-        text, kb = await self.screen_home(message.from_user)
+        missing = await self.gate_missing(message.from_user.id)
+        text, kb = self.gate_screen(missing) if missing else await self.screen_home(message.from_user)
         await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
     def router(self, is_owner):

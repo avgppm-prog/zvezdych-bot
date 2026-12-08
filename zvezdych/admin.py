@@ -852,9 +852,24 @@ class Admin:
             lines.append("Заданий пока нет.")
         ref = int(self.t.cfg.get("ref_reward") or 0)
         extra = " + условия" if tk.needs_profile(self.t.cfg) else ""
+        gate = self.t.cfg.get("gate") or []
         rows += [[b("➕ Новое задание", "tk:add")],
+                 [b(f"🔒 Обязательная подписка ({len(gate)})" if gate else "🔒 Обязательная подписка: выкл", "tk:gate")],
                  [b("🛒 Магазин", "tk:shop"), b((f"👥 За друга: {ref} ✨" if ref else "👥 За друга") + extra, "tk:ref")],
                  [b("💰 Начислить / списать", "tk:adj"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_gate_admin(self):
+        gate = self.t.cfg.get("gate") or []
+        lines = ["🔒 <b>Обязательная подписка</b>", "",
+                 "Пока человек не подписан на все эти каналы, бот не пустит его в меню, задания, магазин и "
+                 "приглашения — покажет каналы и кнопку «✅ Я подписался». На участие в розыгрышах не действует "
+                 "(там своя подписка в настройках розыгрыша). Владельцев не проверяет.", "",
+                 "Бот должен быть админом в каждом канале.", ""]
+        lines += [f"• {esc(c['title'])}" + (f" (@{esc(c['username'])})" if c.get("username") else "") for c in gate] \
+            or ["Каналов нет — бот пускает всех."]
+        rows = [[b(f"🗑 {c['title']}", f"tk:gate:del:{i}")] for i, c in enumerate(gate)]
+        rows += [[b("➕ Добавить канал", "tk:gate:add")], [b("← Назад", "tk")]]
         return "\n".join(lines), kb(rows)
 
     async def screen_ref_admin(self):
@@ -958,6 +973,21 @@ class Admin:
             return None
         if data == "tk:ref":
             return await self.screen_ref_admin()
+        if data == "tk:gate":
+            return await self.screen_gate_admin()
+        if data == "tk:gate:add":
+            self.wait[uid] = ("tk_gate",)
+            await cq.message.answer("Пришли @username канала, ссылку t.me/... или перешли сообщение из него. Бот "
+                                    "должен быть админом канала — иначе он не проверит подписку. /cancel — отмена.")
+            return None
+        if data.startswith("tk:gate:del:"):
+            gate = list(self.t.cfg.get("gate") or [])
+            i = int(data[12:])
+            if 0 <= i < len(gate):
+                gate.pop(i)
+                await self.t.save_cfg(gate=gate)
+                self.t.gate_ok.clear()
+            return await self.screen_gate_admin()
         if data == "tk:ref:base":
             self.wait[uid] = ("tk_ref",)
             await cq.message.answer("Базовая награда за друга в ✨ (засчитывается, когда друг выполнил первое "
@@ -1040,6 +1070,20 @@ class Admin:
             await self.t.save_cfg(ref_reward=number())
             self.wait.pop(uid, None)
             return await self.screen_ref_admin()
+        elif kind == "tk_gate":
+            c = await self.resolve_chat(message, need_admin=True)
+            url = f"https://t.me/{c['username']}" if c.get("username") else c.get("url")
+            if not url:
+                raise ApiError("invalid", "У закрытого канала нет ссылки-приглашения — дай боту право приглашать "
+                                          "пользователей и пришли канал ещё раз")
+            gate = [x for x in self.t.cfg.get("gate") or [] if x["id"] != c["id"]]
+            if len(gate) >= 10:
+                raise ApiError("invalid", "Не больше 10 каналов")
+            gate.append({"id": c["id"], "title": c["title"], "username": c.get("username"), "url": url})
+            await self.t.save_cfg(gate=gate)
+            self.t.gate_ok.clear()
+            self.wait.pop(uid, None)
+            return await self.screen_gate_admin()
         elif kind == "tk_reftext":
             if len(raw) > 500:
                 raise ApiError("invalid", "Слишком длинно — до 500 символов")

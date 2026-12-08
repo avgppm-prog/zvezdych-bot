@@ -338,3 +338,71 @@ def test_share_message(env):
     assert "БЕСПЛАТНЫЕ подарки" in q["text"][0]
     run(env.t.save_cfg(ref_text=""))
     assert "text=" not in env.t.share_url(7)
+
+
+class CQ:
+    def __init__(self, data, uid):
+        self.data, self.from_user = data, user(uid)
+        self.answers, self.screens = [], []
+        outer = self
+
+        class Msg:
+            async def edit_text(self, text, reply_markup=None, **kw):
+                outer.screens.append((text, reply_markup))
+
+        self.message = Msg()
+
+    async def answer(self, text=None, show_alert=False):
+        self.answers.append(text)
+
+
+def test_gate_blocks_menu_until_subscribed(env):
+    gate = [{"id": -1005, "title": "Звёздыч", "username": "zvezd", "url": "https://t.me/zvezd"}]
+
+    async def go():
+        await env.t.load()
+        await env.t.save_cfg(gate=gate)
+        env.t.owner_ids = lambda: [99]
+        await env.t.touch(user(1))
+        tid = await env.t.add_task("link", "Пост", "https://t.me/zv/5", 5)
+        a = CQ(f"u:t:{tid}", 1)
+        await env.t.on_button(a)                                     # задания закрыты
+        b = CQ("u:g", 1)
+        await env.t.on_button(b)                                     # «Я подписался», а подписки нет
+        env.bot.members[(-1005, 1)] = "member"
+        c = CQ("u:g", 1)
+        await env.t.on_button(c)
+        env.bot.members[(-1005, 1)] = "left"                         # кэш 10 минут - не дёргаем Telegram
+        d = CQ("u:s", 1)
+        await env.t.on_button(d)
+        owner = await env.t.gate_missing(99, fresh=True)
+        env.bot.members[(-1005, 2)] = "error"                        # бот не видит канал - не запираем
+        broken = await env.t.gate_missing(2, fresh=True)
+        return a, b, c, d, owner, broken
+    a, b, c, d, owner, broken = run(go())
+    text, kb = a.screens[-1]
+    assert "подпишись на канал" in text and kb["inline_keyboard"][0][0]["url"] == "https://t.me/zvezd"
+    assert kb["inline_keyboard"][-1][0]["callback_data"] == "u:g"
+    assert "не найдена" in b.answers[-1] and "🔒" in b.screens[-1][0]
+    assert "Спасибо" in c.answers[-1] and "Твой баланс" in c.screens[-1][0]
+    assert "Магазин" in d.screens[-1][0] and owner == [] and broken == []
+
+
+def test_gate_on_start_keeps_referral(env):
+    sent = []
+
+    class Msg:
+        from_user = user(5)
+
+        async def answer(self, text, **kw):
+            sent.append(text)
+
+    async def go():
+        await env.t.load()
+        await env.t.save_cfg(gate=[{"id": -1005, "title": "Звёздыч", "username": "zvezd"}])
+        await env.t.touch(user(1))
+        await env.t.touch(user(5), ref=1)                            # /start r1
+        await env.t.send_home(Msg())
+        return await env.db.one("SELECT ref_by FROM users WHERE user_id = 5")
+    u = run(go())
+    assert u["ref_by"] == 1 and "🔒" in sent[-1]
