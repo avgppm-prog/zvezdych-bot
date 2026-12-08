@@ -866,9 +866,9 @@ class Admin:
                  "приглашения — покажет каналы и кнопку «✅ Я подписался». На участие в розыгрышах не действует "
                  "(там своя подписка в настройках розыгрыша). Владельцев не проверяет.", "",
                  "Бот должен быть админом в каждом канале.", ""]
-        lines += [f"• {esc(c['title'])}" + (f" (@{esc(c['username'])})" if c.get("username") else "") for c in gate] \
+        lines += [f"• {esc(c['title'])} → {esc(c.get('url') or 'без кнопки')}" for c in gate] \
             or ["Каналов нет — бот пускает всех."]
-        rows = [[b(f"🗑 {c['title']}", f"tk:gate:del:{i}")] for i, c in enumerate(gate)]
+        rows = [[b(f"🔗 {c['title']}", f"tk:gate:link:{i}"), b("🗑", f"tk:gate:del:{i}")] for i, c in enumerate(gate)]
         rows += [[b("➕ Добавить канал", "tk:gate:add")], [b("← Назад", "tk")]]
         return "\n".join(lines), kb(rows)
 
@@ -980,6 +980,17 @@ class Admin:
             await cq.message.answer("Пришли @username канала, ссылку t.me/... или перешли сообщение из него. Бот "
                                     "должен быть админом канала — иначе он не проверит подписку. /cancel — отмена.")
             return None
+        if data.startswith("tk:gate:link:"):
+            gate = self.t.cfg.get("gate") or []
+            i = int(data[13:])
+            if not 0 <= i < len(gate):
+                return await self.screen_gate_admin()
+            self.tdrafts[uid] = {"gate": dict(gate[i])}
+            self.wait[uid] = ("tk_gatelink",)
+            await cq.message.answer(f"Новая ссылка для кнопки «{esc(gate[i]['title'])}» (сейчас: "
+                                    f"{esc(gate[i].get('url') or '—')}). Пришли ссылку или «-» — оставить как есть. "
+                                    "/cancel — отмена.", parse_mode="HTML", disable_web_page_preview=True)
+            return None
         if data.startswith("tk:gate:del:"):
             gate = list(self.t.cfg.get("gate") or [])
             i = int(data[12:])
@@ -1073,15 +1084,36 @@ class Admin:
         elif kind == "tk_gate":
             c = await self.resolve_chat(message, need_admin=True)
             url = f"https://t.me/{c['username']}" if c.get("username") else c.get("url")
-            if not url:
-                raise ApiError("invalid", "У закрытого канала нет ссылки-приглашения — дай боту право приглашать "
-                                          "пользователей и пришли канал ещё раз")
             gate = [x for x in self.t.cfg.get("gate") or [] if x["id"] != c["id"]]
             if len(gate) >= 10:
                 raise ApiError("invalid", "Не больше 10 каналов")
-            gate.append({"id": c["id"], "title": c["title"], "username": c.get("username"), "url": url})
+            self.tdrafts[uid] = {"gate": {"id": c["id"], "title": c["title"], "username": c.get("username"),
+                                          "url": url}}
+            self.wait[uid] = ("tk_gatelink",)
+            await message.answer(f"Канал: <b>{esc(c['title'])}</b>.\n\nКакую ссылку поставить на кнопку? Пришли свою "
+                                 "(например пригласительную <code>https://t.me/+AbCd…</code> или ссылку с заявками)"
+                                 + (f" или «-» — оставить стандартную: {esc(url)}" if url else
+                                    ". У закрытого канала без своей ссылки кнопки не будет — пришли ссылку.")
+                                 + "\n/cancel — отмена.", parse_mode="HTML", disable_web_page_preview=True)
+            return None
+        elif kind == "tk_gatelink":
+            ch = (self.tdrafts.get(uid) or {}).get("gate")
+            if not ch:
+                self.wait.pop(uid, None)
+                return await self.screen_gate_admin()
+            if raw in ("-", "—"):
+                if not ch.get("url"):
+                    raise ApiError("invalid", "У этого канала нет стандартной ссылки — пришли свою")
+            elif re.fullmatch(r"(https?://)?(t\.me|telegram\.me)/\S+|https?://\S+", raw):
+                ch["url"] = raw if raw.startswith("http") else "https://" + raw
+            else:
+                raise ApiError("invalid", "Нужна ссылка вида https://t.me/+AbCd… или «-»")
+            gate = [x for x in self.t.cfg.get("gate") or [] if x["id"] != ch["id"]]
+            old = next((i for i, x in enumerate(self.t.cfg.get("gate") or []) if x["id"] == ch["id"]), None)
+            gate.insert(old if old is not None else len(gate), ch)
             await self.t.save_cfg(gate=gate)
             self.t.gate_ok.clear()
+            self.tdrafts.pop(uid, None)
             self.wait.pop(uid, None)
             return await self.screen_gate_admin()
         elif kind == "tk_reftext":

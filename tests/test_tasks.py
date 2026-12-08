@@ -204,6 +204,31 @@ def test_user_screens(env):
     assert "https://t.me/zvezdych_bot?start=r1" in ref[0]
 
 
+@pytest.fixture
+def admin_mod(monkeypatch):
+    import importlib
+
+    class Any_:
+        def __getattr__(self, name):
+            return Any_()
+
+        def __call__(self, *a, **k):
+            return Any_()
+
+        def __eq__(self, other):
+            return Any_()
+    ag = types.ModuleType("aiogram")
+    ag.F, ag.Router = Any_(), Any_
+    flt = types.ModuleType("aiogram.filters")
+    flt.Command = flt.CommandStart = Any_
+    tp = sys.modules["aiogram.types"]
+    tp.CallbackQuery = tp.Message = object
+    monkeypatch.setitem(sys.modules, "aiogram", ag)
+    monkeypatch.setitem(sys.modules, "aiogram.filters", flt)
+    monkeypatch.delitem(sys.modules, "zvezdych.admin", raising=False)
+    return importlib.import_module("zvezdych.admin")
+
+
 def test_admin_task_wizard(env, monkeypatch):
     import importlib
 
@@ -406,3 +431,44 @@ def test_gate_on_start_keeps_referral(env):
         return await env.db.one("SELECT ref_by FROM users WHERE user_id = 5")
     u = run(go())
     assert u["ref_by"] == 1 and "🔒" in sent[-1]
+
+
+def test_admin_gate_custom_link(env, admin_mod):
+    adm = admin_mod.Admin(SimpleNamespace(db=env.db), None, lambda: [1], None, env.t)
+    out = []
+
+    async def resolve(message, need_admin):
+        assert need_admin
+        return {"id": -1009, "title": "Закрытый", "username": None, "type": "channel", "url": None}
+    adm.resolve_chat = resolve
+
+    class M:
+        def __init__(self, text):
+            self.text, self.photo = text, None
+            self.from_user = SimpleNamespace(id=1)
+
+        async def answer(self, text, **kw):
+            out.append(text)
+
+    class CQ_:
+        def __init__(self, data):
+            self.data, self.from_user, self.message = data, SimpleNamespace(id=1), M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        await env.t.load()
+        await adm.on_tk_button(CQ_("tk:gate:add"), "tk:gate:add")
+        await adm.on_input(M("@closed"))
+        await adm.on_input(M("-"))                          # стандартной ссылки нет - нельзя
+        await adm.on_input(M("t.me/+AbCdEf123"))
+        first = list(env.t.cfg["gate"])
+        await adm.on_tk_button(CQ_("tk:gate:link:0"), "tk:gate:link:0")
+        await adm.on_input(M("https://t.me/+NewLink"))
+        return first, env.t.cfg["gate"]
+    first, after = run(go())
+    assert first == [{"id": -1009, "title": "Закрытый", "username": None, "url": "https://t.me/+AbCdEf123"}]
+    assert after[0]["url"] == "https://t.me/+NewLink" and len(after) == 1
+    assert any("нет стандартной ссылки" in t for t in out)
+    assert env.t.gate_screen(after)[1]["inline_keyboard"][0][0]["url"] == "https://t.me/+NewLink"
