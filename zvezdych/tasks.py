@@ -41,7 +41,9 @@ REF_KINDS = {"nft": "НФТ в профиле", "gifts": "подарков в п
 REF_TRIES = 6                          # столько раз (раз в 10 минут) пробуем посмотреть профиль друга
 UNIT = "✨"
 KINDS = {"channel": "📢", "bot": "🤖", "link": "🔗", "photo": "📸"}
-VISIT_SECONDS = 8                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
+VISIT_SECONDS = 8
+MAX_PROOF_PHOTOS = 10
+PROOF_SETTLE = 1.5                     # альбом приходит пачкой сообщений - ждём, пока все придут                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
 MEMBER_OK = ("creator", "administrator", "member")
 
 
@@ -117,6 +119,8 @@ class Tasks:
         self.username: str | None = None
         self.owner_ids = lambda: []
         self.wait_proof: dict[int, int] = {}     # кто сейчас присылает фото: user -> task
+        self.proof_files: dict[int, list[str]] = {}   # собранные фото: user -> file_id
+        self.proof_timer: dict[int, asyncio.Task] = {}
         self.gate_ok: dict[int, float] = {}      # кто недавно прошёл обязательную подписку (не дёргаем Telegram)
         giveaways.hooks.append(self.on_delivered)
 
@@ -285,8 +289,11 @@ class Tasks:
                                 (task_id, uid))
         return row["status"] if row else None
 
-    async def submit_proof(self, user, task_id: int, file_id: str) -> str:
-        """Человек прислал фото: в очередь на проверку и владельцам на кнопки."""
+    async def submit_proof(self, user, task_id: int, files) -> str:
+        """Человек прислал фото (одно или несколько): в очередь на проверку и владельцам на кнопки."""
+        files = [files] if isinstance(files, str) else list(files)[:MAX_PROOF_PHOTOS]
+        if not files:
+            return "Сначала пришли фото"
         t = await self.db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
         if not t or not t["active"] or t["kind"] != "photo":
             return "Это задание больше не доступно"
@@ -296,8 +303,9 @@ class Tasks:
             return "Это задание уже выполнили максимальное число раз"
         if await self.proof_state(user.id, task_id) == "pending":
             return "⏳ Твоё фото уже на проверке — дождись решения"
-        pid = (await self.db.run("INSERT INTO proofs(task_id, user_id, file_id, status, at) VALUES (?, ?, ?, "
-                                 "'pending', ?)", (task_id, user.id, file_id, int(time.time())))).lastrowid
+        pid = (await self.db.run("INSERT INTO proofs(task_id, user_id, file_id, files, status, at) VALUES (?, ?, ?, ?, "
+                                 "'pending', ?)", (task_id, user.id, files[0], json.dumps(files),
+                                                   int(time.time())))).lastrowid
         await self.send_proof(pid)
         return "📨 Фото отправлено на проверку! Баллы придут, как только его примут."
 
@@ -308,15 +316,51 @@ class Tasks:
             return
         who = ("@" + esc(p["username"])) if p["username"] else \
             f'<a href="tg://user?id={p["user_id"]}">{esc(p["name"] or p["user_id"])}</a>'
+        files = json.loads(p["files"] or "null") or [p["file_id"]]
         caption = (f"📸 <b>Проверка задания</b> #{pid}\n\n«{esc(p['title'])}» · +{pts(p['reward'])}\n"
-                   f"От: {who} (id <code>{p['user_id']}</code>)")
+                   f"От: {who} (id <code>{p['user_id']}</code>)" + (f"\nФото: {len(files)}" if len(files) > 1 else ""))
         kb = self._kb([[{"text": "✅ Принять", "callback_data": f"pr:a:{pid}"},
                         {"text": "❌ Отклонить", "callback_data": f"pr:r:{pid}"}]])
         for uid in to or list(self.owner_ids()):
             try:
-                await self.bot.send_photo(uid, p["file_id"], caption=caption, parse_mode="HTML", reply_markup=kb)
+                if len(files) == 1:
+                    await self.bot.send_photo(uid, files[0], caption=caption, parse_mode="HTML", reply_markup=kb)
+                else:       # альбом без кнопок (так в Telegram нельзя) + сообщение с кнопками ответом на него
+                    from aiogram.types import InputMediaPhoto, ReplyParameters
+
+                    album = await self.bot.send_media_group(uid, [InputMediaPhoto(media=f) for f in files])
+                    await self.bot.send_message(uid, caption, parse_mode="HTML", reply_markup=kb,
+                                                reply_parameters=ReplyParameters(message_id=album[0].message_id,
+                                                                                 allow_sending_without_reply=True))
             except Exception as e:  # noqa: BLE001 - владелец ещё не писал боту
                 log.info("proof %s to %s: %s", pid, uid, type(e).__name__)
+
+    async def add_proof_photo(self, message) -> None:
+        """Фото от человека, который сдаёт задание: копим (альбом - пачкой), потом одна кнопка «Отправить»."""
+        uid = message.from_user.id
+        files = self.proof_files.setdefault(uid, [])
+        if len(files) >= MAX_PROOF_PHOTOS:
+            return
+        files.append(message.photo[-1].file_id)
+        old = self.proof_timer.get(uid)
+        if old and not old.done():
+            old.cancel()
+
+        async def later():
+            await asyncio.sleep(PROOF_SETTLE)
+            n = len(self.proof_files.get(uid) or [])
+            more = f" (максимум {MAX_PROOF_PHOTOS})" if n >= MAX_PROOF_PHOTOS else " — можешь прислать ещё"
+            await message.answer(f"📎 Фото: {n}{more}. Когда всё готово — отправь на проверку.",
+                                 reply_markup=self._kb([[{"text": "✅ Отправить на проверку", "callback_data": "u:ps"}],
+                                                        [{"text": "🗑 Начать заново", "callback_data": "u:pc"}]]))
+        self.proof_timer[uid] = asyncio.create_task(later())
+
+    def drop_proof(self, uid: int) -> None:
+        self.wait_proof.pop(uid, None)
+        self.proof_files.pop(uid, None)
+        t = self.proof_timer.pop(uid, None)
+        if t and not t.done():
+            t.cancel()
 
     async def review(self, pid: int, approve: bool, by: int) -> str:
         """Решение владельца по фото. Возвращает текст для владельца."""
@@ -618,9 +662,21 @@ class Tasks:
         elif data.startswith("u:t:"):
             screen = await self.screen_task(user, int(data[4:]))
         elif data.startswith("u:p:"):
+            self.drop_proof(user.id)
             self.wait_proof[user.id] = int(data[4:])
-            note, alert, screen = "📸 Пришли фото-доказательство следующим сообщением (именно фото, не файлом)", \
-                True, None
+            note, alert, screen = (f"📸 Пришли фото-доказательство — одно или несколько (до {MAX_PROOF_PHOTOS}, можно "
+                                   "альбомом). Именно фото, не файлом.", True, None)
+        elif data == "u:ps":
+            task_id, files = self.wait_proof.get(user.id), list(self.proof_files.get(user.id) or [])
+            if not task_id or not files:
+                note, alert, screen = "Сначала выбери задание и пришли фото", True, await self.screen_tasks(user)
+            else:
+                self.drop_proof(user.id)
+                note, alert = await self.submit_proof(user, task_id, files), True
+                screen = await self.screen_tasks(user)
+        elif data == "u:pc":
+            self.proof_files.pop(user.id, None)
+            note, alert, screen = "Фото сброшены — присылай заново", False, None
         elif data.startswith("u:c:"):
             note = await self.check(user, int(data[4:]))
             alert = True
@@ -689,7 +745,7 @@ class Tasks:
 
         @r.message(Command("tasks", "menu"), private)
         async def menu(message: Message) -> None:
-            self.wait_proof.pop(message.from_user.id, None)
+            self.drop_proof(message.from_user.id)
             await self.touch(message.from_user)
             await self.send_home(message)
 
@@ -699,12 +755,11 @@ class Tasks:
                 await message.answer("Пришли именно фото (не файлом) — или /tasks, чтобы вернуться.")
                 return
             if await self.gate_missing(message.from_user.id):
-                self.wait_proof.pop(message.from_user.id, None)
+                self.drop_proof(message.from_user.id)
                 await self.send_home(message)
                 return
-            task_id = self.wait_proof.pop(message.from_user.id)
             await self.touch(message.from_user)
-            await message.answer(await self.submit_proof(message.from_user, task_id, message.photo[-1].file_id))
+            await self.add_proof_photo(message)
 
         @r.callback_query(F.data.startswith("pr:"))
         async def review(cq: CallbackQuery) -> None:
@@ -714,8 +769,12 @@ class Tasks:
             _, act, pid = cq.data.split(":")
             res = await self.review(int(pid), act == "a", cq.from_user.id)
             try:
-                await cq.message.edit_caption(caption=esc(cq.message.caption or "") + f"\n\n<b>{esc(res)}</b>",
-                                              parse_mode="HTML", reply_markup=None)
+                if getattr(cq.message, "photo", None):
+                    await cq.message.edit_caption(caption=esc(cq.message.caption or "") + f"\n\n<b>{esc(res)}</b>",
+                                                  parse_mode="HTML", reply_markup=None)
+                else:           # несколько фото: кнопки на отдельном сообщении под альбомом
+                    await cq.message.edit_text(esc(cq.message.text or "") + f"\n\n<b>{esc(res)}</b>",
+                                               parse_mode="HTML", reply_markup=None)
             except Exception:  # noqa: BLE001
                 pass
             await cq.answer(res)

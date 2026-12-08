@@ -160,7 +160,8 @@ CREATE TABLE IF NOT EXISTS proofs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id     INTEGER NOT NULL,
     user_id     INTEGER NOT NULL,
-    file_id     TEXT NOT NULL,           -- фото-доказательство
+    file_id     TEXT NOT NULL,           -- первое фото-доказательство
+    files       TEXT,                    -- JSON: все фото (до 10)
     status      TEXT NOT NULL,           -- pending | approved | rejected
     at          INTEGER NOT NULL,
     reviewed_by INTEGER,
@@ -177,6 +178,7 @@ MIGRATIONS = {
     "giveaways": {"items": "TEXT"},
     "giveaway_users": {"item": "TEXT"},
     "tasks": {"descr": "TEXT"},
+    "proofs": {"files": "TEXT"},
     "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0"},
     "raffles": {"prize_kind": "TEXT NOT NULL DEFAULT 'gift'", "items": "TEXT", "seed": "TEXT", "commit_hash": "TEXT",
                 "check_url": "TEXT", "draw_log": "TEXT"},

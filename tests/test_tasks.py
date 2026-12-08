@@ -21,6 +21,8 @@ def fake_aiogram(monkeypatch):
     t = types.ModuleType("aiogram.types")
     t.InlineKeyboardButton = lambda **k: k
     t.InlineKeyboardMarkup = lambda **k: k
+    t.InputMediaPhoto = lambda **k: k
+    t.ReplyParameters = lambda **k: SimpleNamespace(**k)
     monkeypatch.setitem(sys.modules, "aiogram", types.ModuleType("aiogram"))
     monkeypatch.setitem(sys.modules, "aiogram.types", t)
 
@@ -40,6 +42,10 @@ class Bot:
 
     async def send_photo(self, uid, photo, caption=None, reply_markup=None, **kw):
         self.dms.append((uid, caption, photo, reply_markup))
+
+    async def send_media_group(self, uid, media):
+        self.dms.append((uid, "album", [m["media"] for m in media], None, None))
+        return [SimpleNamespace(message_id=500 + i) for i in range(len(media))]
 
 
 @pytest.fixture
@@ -537,3 +543,37 @@ def test_admin_photo_task_wizard(env, admin_mod):
     t = run(go())[0]
     assert (t["kind"], t["title"], t["url"], t["reward"], t["descr"]) == \
         ("photo", "Отзыв в чате", "", 40, "Оставь отзыв и пришли скрин с ником")
+
+
+def test_proof_with_several_photos(env, monkeypatch):
+    monkeypatch.setattr(tk, "PROOF_SETTLE", 0)
+    status = []
+
+    class Msg:
+        def __init__(self, fid):
+            self.from_user = user(2)
+            self.photo = [SimpleNamespace(file_id=fid + "_small"), SimpleNamespace(file_id=fid)]
+
+        async def answer(self, text, reply_markup=None, **kw):
+            status.append((text, reply_markup))
+
+    async def go():
+        await env.t.load()
+        env.t.owner_ids = lambda: [99]
+        await env.t.touch(user(2))
+        tid = await env.t.add_task("photo", "Отзыв", "", 40, descr="скрины")
+        await env.t.on_button(CQ(f"u:p:{tid}", 2))
+        for f in ("A", "B", "C"):                                   # альбом: три сообщения подряд
+            await env.t.add_proof_photo(Msg(f))
+        await asyncio.sleep(0.01)
+        cq = CQ("u:ps", 2)
+        await env.t.on_button(cq)
+        return cq, await env.db.one("SELECT files FROM proofs WHERE id = 1")
+    cq, row = run(go())
+    assert len(status) == 1 and status[0][0].startswith("📎 Фото: 3")                    # одно сообщение на альбом
+    assert status[0][1]["inline_keyboard"][0][0]["callback_data"] == "u:ps"
+    assert row["files"] == '["A", "B", "C"]' and cq.answers[-1].startswith("📨")
+    album = [m for m in env.bot.dms if m[1] == "album"][0]
+    assert album[0] == 99 and album[2] == ["A", "B", "C"]
+    text = [m for m in env.bot.dms if m[0] == 99 and m[1] != "album"][-1][1]
+    assert "Фото: 3" in text and env.t.wait_proof == {} and env.t.proof_files == {}
