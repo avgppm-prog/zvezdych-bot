@@ -869,8 +869,10 @@ class Admin:
         lines += ["• " + esc(x) for x in rules] or ["• нет — засчитывается любой новый человек"]
         lines += ["", "Чтобы проверить профиль, релеер должен найти друга: у того должен быть username, или он "
                       "должен быть в чате проекта."]
+        lines += ["", "<b>Текст приглашения</b> (подставляется при «📤 Отправить другу», ссылка добавится сама):",
+                  f"<blockquote>{esc(c.get('ref_text') or '—')}</blockquote>"]
         rating = m.get("rating")
-        rows = [[b("✏️ Базовая награда", "tk:ref:base")],
+        rows = [[b("✏️ Базовая награда", "tk:ref:base"), b("💬 Текст приглашения", "tk:ref:text")],
                 [b(f"🔍 Мин. НФТ: {m.get('nft') or 0}", "tk:ref:min:nft"),
                  b(f"🔍 Мин. подарков: {m.get('gifts') or 0}", "tk:ref:min:gifts")],
                 [b(f"🔍 Мин. рейтинг: {'—' if rating is None else rating}", "tk:ref:min:rating")],
@@ -961,6 +963,11 @@ class Admin:
             await cq.message.answer("Базовая награда за друга в ✨ (засчитывается, когда друг выполнил первое "
                                     "задание). 0 — без базовой награды (только бонусы). /cancel — отмена.")
             return None
+        if data == "tk:ref:text":
+            self.wait[uid] = ("tk_reftext",)
+            await cq.message.answer("Пришли текст приглашения — его увидит друг вместе со ссылкой (до 500 символов, "
+                                    "эмодзи можно). «-» — только ссылка. /cancel — отмена.")
+            return None
         if data.startswith("tk:ref:min:"):
             kind = data[11:]
             self.wait[uid] = ("tk_refmin", kind)
@@ -1031,6 +1038,12 @@ class Admin:
 
         if kind == "tk_ref":
             await self.t.save_cfg(ref_reward=number())
+            self.wait.pop(uid, None)
+            return await self.screen_ref_admin()
+        elif kind == "tk_reftext":
+            if len(raw) > 500:
+                raise ApiError("invalid", "Слишком длинно — до 500 символов")
+            await self.t.save_cfg(ref_text="" if raw in ("-", "—") else (message.text or "").strip())
             self.wait.pop(uid, None)
             return await self.screen_ref_admin()
         elif kind == "tk_refmin":

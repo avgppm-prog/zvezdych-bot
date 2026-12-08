@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import time
+from urllib.parse import quote
 
 import asyncio
 
@@ -27,7 +28,11 @@ DEFAULTS = {"ref_reward": 50,
             # кого засчитывать: минимум НФТ / подарков в профиле, минимальный рейтинг (None - не важно)
             "ref_min": {"nft": 0, "gifts": 0, "rating": None},
             # бонусы: [{"kind": nft|gifts|rating, "min": N, "reward": X}] - даётся наибольшая подходящая награда
-            "ref_bonus": []}
+            "ref_bonus": [],
+            # текст, который подставляется при «Отправить другу» (ссылка добавится сама)
+            "ref_text": "🎁 Раздают БЕСПЛАТНЫЕ подарки Telegram — мишки, звёзды и даже НФТ! 🧸💎\n"
+                        "Я уже забираю — выполняй простые задания и меняй баллы на подарки. "
+                        "Заходи по моей ссылке, пока не разобрали 👇"}
 REF_KINDS = {"nft": "НФТ в профиле", "gifts": "подарков в профиле", "rating": "рейтинг"}
 REF_TRIES = 6                          # столько раз (раз в 10 минут) пробуем посмотреть профиль друга
 UNIT = "✨"
@@ -267,6 +272,12 @@ class Tasks:
     def ref_link(self, uid: int) -> str:
         return f"https://t.me/{self.username}?start=r{uid}" if self.username else ""
 
+    def share_url(self, uid: int) -> str:
+        """Кнопка «Отправить другу»: Telegram откроет выбор чата с готовым текстом и ссылкой."""
+        link = self.ref_link(uid)
+        text = (self.cfg.get("ref_text") or "").strip()
+        return f"https://t.me/share/url?url={quote(link, safe='')}" + (f"&text={quote(text, safe='')}" if text else "")
+
     async def ref_stats(self, uid: int) -> dict:
         row = await self.db.one("SELECT COUNT(*) n, SUM(ref_paid = 1 AND ref_reward > 0) paid, "
                                 "COALESCE(SUM(CASE WHEN ref_paid = 1 THEN ref_reward END), 0) earned "
@@ -451,7 +462,7 @@ class Tasks:
                 + f"\nТвоя ссылка:\n<code>{esc(link)}</code>\n\n"
                 f"Пришли по ссылке: {st['invited']}, засчитано: {st['paid']}, заработано: {pts(st['earned'])}") \
             if on else "👥 Приглашения друзей сейчас не награждаются."
-        rows = [[{"text": "📤 Отправить другу", "url": f"https://t.me/share/url?url={link}"}]] if on and link else []
+        rows = [[{"text": "📤 Отправить другу", "url": self.share_url(user.id)}]] if on and link else []
         rows.append([{"text": "← Назад", "callback_data": "u:h"}])
         return text, self._kb(rows)
 

@@ -322,3 +322,19 @@ def test_ref_with_profile_check(env, monkeypatch):
     assert u4["ref_paid"] == 1 and "подарков" in u4["ref_note"]                              # 4 не подошёл
     assert calls[0] == (2, -100777) and st == {"invited": 3, "paid": 2, "earned": 110}
     assert "не подошёл" in env.bot.dms[-1][1]
+
+
+def test_share_message(env):
+    from urllib.parse import parse_qs, urlparse
+
+    async def go():
+        await env.t.load()
+        await env.t.touch(user(7))
+        return await env.t.screen_ref(user(7))
+    text, kb = run(go())
+    url = kb["inline_keyboard"][0][0]["url"]
+    q = parse_qs(urlparse(url).query)
+    assert url.startswith("https://t.me/share/url?") and q["url"] == ["https://t.me/zvezdych_bot?start=r7"]
+    assert "БЕСПЛАТНЫЕ подарки" in q["text"][0]
+    run(env.t.save_cfg(ref_text=""))
+    assert "text=" not in env.t.share_url(7)
