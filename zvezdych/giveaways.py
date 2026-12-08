@@ -12,6 +12,7 @@
 """
 import asyncio
 import html
+import json
 import logging
 import random
 import re
@@ -110,9 +111,10 @@ class Giveaways:
         async with self.db.tx() as tx:
             cur = await tx.run(
                 "INSERT INTO giveaways(created_at, owner_id, link, post_key, title, chat_id, gift_id, label, price, "
-                "target, mode, delay_min, delay_max, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'running')",
+                "target, mode, delay_min, delay_max, status, items) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'running', ?)",
                 (int(time.time()), owner_id, d["link"], d["key"], d.get("title") or "", d.get("chat_id"), str(g["id"]),
-                 label, int(g["price"]), target, d["mode"], d["delay"][0], d["delay"][1]))
+                 d.get("label") or label, int(g["price"]), target, d["mode"], d["delay"][0], d["delay"][1],
+                 json.dumps(d["items"], ensure_ascii=False) if d.get("items") else None))
             gid = cur.lastrowid
             for pos, u in enumerate(users):
                 await tx.run("INSERT INTO giveaway_users(giveaway_id, pos, user_id, username, name, msg_id, status) "
@@ -159,9 +161,11 @@ class Giveaways:
         except asyncio.TimeoutError:
             return False
 
-    async def _set_user(self, gid: int, uid: int, status: str, error: str | None = None) -> None:
-        await self.db.run("UPDATE giveaway_users SET status = ?, error = ?, sent_at = ? WHERE giveaway_id = ? "
-                          "AND user_id = ?", (status, error, int(time.time()) if status == "sent" else None, gid, uid))
+    async def _set_user(self, gid: int, uid: int, status: str, error: str | None = None,
+                        item: str | None = None) -> None:
+        await self.db.run("UPDATE giveaway_users SET status = ?, error = ?, sent_at = ?, item = COALESCE(?, item) "
+                          "WHERE giveaway_id = ? AND user_id = ?",
+                          (status, error, int(time.time()) if status == "sent" else None, item, gid, uid))
 
     async def _finish(self, gid: int, status: str, error: str | None = None) -> None:
         await self.db.run("UPDATE giveaways SET status = ?, error = ?, finished_at = ? WHERE id = ?",
@@ -192,6 +196,7 @@ class Giveaways:
         g = await self.db.one("SELECT * FROM giveaways WHERE id = ?", (gid,))
         if not g or g["status"] != "running":
             return
+        items = json.loads(g.get("items") or "null") or None      # НФТ по местам
         waits = 0
         while True:
             if self.stop_flags.get(gid) and self.stop_flags[gid].is_set():
@@ -203,16 +208,22 @@ class Giveaways:
                                   "ORDER BY pos LIMIT 1", (gid,))
             if u is None:
                 return await self._finish(gid, "done", "Участники в комментариях закончились")
-            await self._set_user(gid, u["user_id"], "sending")
+            item = items[p.get("sent", 0) + p.get("unclear", 0)] if items else None
+            await self._set_user(gid, u["user_id"], "sending", item=item["slug"] if item else None)
             try:
-                await gifter.buy_gift(int(g["gift_id"]), u["user_id"], u["username"], text=g_text(g),
-                                      chat=g["chat_id"], msg_id=u["msg_id"], name=u["name"])
+                if item:
+                    await gifter.transfer(item, u["user_id"], u["username"], chat=g["chat_id"], msg_id=u["msg_id"],
+                                          name=u["name"])
+                else:
+                    await gifter.buy_gift(int(g["gift_id"]), u["user_id"], u["username"], text=g_text(g),
+                                          chat=g["chat_id"], msg_id=u["msg_id"], name=u["name"])
             except SendError as e:
                 if e.unclear:
                     await self._set_user(gid, u["user_id"], "unclear", e.text)
                 elif e.kind == "wait":
                     # Telegram просит подождать - ждём и пробуем того же человека, это не его вина
-                    await self._set_user(gid, u["user_id"], "wait")
+                    await self.db.run("UPDATE giveaway_users SET status = 'wait', item = NULL WHERE giveaway_id = ? "
+                                      "AND user_id = ?", (gid, u["user_id"]))
                     waits += 1
                     log.info("giveaway #%s: flood wait %ss", gid, e.wait)
                     if waits > 20:
@@ -220,11 +231,13 @@ class Giveaways:
                     if await self._pause(gid, e.wait + 5):
                         return await self._finish(gid, "stopped")
                     continue
-                elif e.kind in ("funds", "account", "gone"):
-                    await self._set_user(gid, u["user_id"], "wait")      # человек остаётся в очереди
+                elif e.kind in ("funds", "account", "gone", "nft"):
+                    await self.db.run("UPDATE giveaway_users SET status = 'wait', item = NULL WHERE giveaway_id = ? "
+                                      "AND user_id = ?", (gid, u["user_id"]))     # человек остаётся в очереди
                     return await self._finish(gid, "failed", e.text)
                 else:                                                   # не нашёлся / не принимает - следующий
-                    await self._set_user(gid, u["user_id"], "failed", e.text)
+                    await self.db.run("UPDATE giveaway_users SET status = 'failed', error = ?, item = NULL "
+                                      "WHERE giveaway_id = ? AND user_id = ?", (e.text, gid, u["user_id"]))
             else:
                 await self._set_user(gid, u["user_id"], "sent")
             waits = 0

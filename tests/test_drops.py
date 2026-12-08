@@ -619,3 +619,63 @@ def test_admin_raffle_wizard(env, admin_mod, monkeypatch):
     assert d["end_i"] == (rf.DEFAULT_END + 1) % len(rf.ENDS)
     assert any("Победителей: <b>3</b>" in t and "всего <b>45★</b>" in t for t in out)
     assert any("от 1 до 500" in t for t in out) and "через 3 д" in screen[0]
+
+
+def test_admin_raffle_nft_picker(env, admin_mod, monkeypatch):
+    from zvezdych import raffles as rf
+    published = []
+    nfts = [{"slug": "A-1", "title": "Pepe #1", "msg_id": 1, "fee": 25, "can_transfer_at": None},
+            {"slug": "B-2", "title": "Cap #2", "msg_id": 2, "fee": 0, "can_transfer_at": None},
+            {"slug": "C-3", "title": "Bear #3", "msg_id": 3, "fee": 0, "can_transfer_at": 4_000_000_000},
+            {"slug": "D-4", "title": "Busy #4", "msg_id": 4, "fee": 0, "can_transfer_at": None}]
+
+    class R:
+        label = staticmethod(rf.Raffles.label)
+        ends_at = staticmethod(rf.Raffles.ends_at)
+
+        async def reserved(self):
+            return {"D-4"}
+
+        async def publish(self, d, owner_id):
+            published.append(d)
+            return {"id": 1}
+
+        async def recent(self, n=6):
+            return []
+
+    class Gf:
+        async def status(self, fresh=False):
+            return {"state": "ready", "stars": 10}
+
+        async def nfts(self):
+            return nfts
+
+    monkeypatch.setattr(admin_mod, "gifter", Gf())
+    adm = admin_mod.Admin(env.drops, None, lambda: [1], R())
+
+    class CQ:
+        def __init__(self, data):
+            self.data, self.from_user = data, SimpleNamespace(id=1)
+            self.message = SimpleNamespace(chat=SimpleNamespace(id=1))
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        adm.rdrafts[1] = {"text": "Розыгрыш", "photo": None, "chat": {"id": -1, "title": "Ч"}, "winners": 1,
+                          "gift": None, "prize_kind": "gift", "items": [], "end_i": rf.DEFAULT_END, "ends_at": None,
+                          "required": [], "button": "🎉 Участвовать"}
+        picker = await adm.on_rf_button(CQ("rf:nft:0"), "rf:nft:0")
+        await adm.on_rf_button(CQ("rf:nt:1"), "rf:nt:1")       # Cap - 1-е место
+        await adm.on_rf_button(CQ("rf:nt:0"), "rf:nt:0")       # Pepe - 2-е
+        after = await adm.on_rf_button(CQ("rf:nft:0"), "rf:nft:0")
+        screen = await adm.on_rf_button(CQ("rf:d"), "rf:d")
+        await adm.on_rf_button(CQ("rf:go"), "rf:go")
+        return picker, after, screen
+    picker, after, screen = run(go())
+    labels = [r[0]["text"] for r in picker[1]["inline_keyboard"] if r]
+    assert not any("Busy" in t for t in labels) and any(t.startswith("⏳ Bear #3") for t in labels)
+    labels = [r[0]["text"] for r in after[1]["inline_keyboard"] if r]
+    assert "🥇 Cap #2" in labels and "🥈 Pepe #1 · 25★" in labels
+    assert "Победителей: <b>2</b>" in screen[0] and "<b>25★</b>" in screen[0] and "🥇 Cap #2" in screen[0]
+    assert [it["slug"] for it in published[0]["items"]] == ["B-2", "A-1"] and published[0]["prize_kind"] == "nft"

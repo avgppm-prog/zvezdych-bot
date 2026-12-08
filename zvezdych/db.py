@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS giveaways (
     delay_max   INTEGER NOT NULL,
     status      TEXT NOT NULL,          -- running | done | stopped | failed
     error       TEXT,
-    finished_at INTEGER
+    finished_at INTEGER,
+    items       TEXT                    -- JSON: НФТ по местам (вместо обычного подарка) или NULL
 );
 CREATE TABLE IF NOT EXISTS giveaway_users (
     giveaway_id INTEGER NOT NULL,
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS giveaway_users (
     status      TEXT NOT NULL,          -- wait | sending | sent | failed | unclear
     error       TEXT,
     sent_at     INTEGER,
+    item        TEXT,                   -- slug переданного НФТ
     PRIMARY KEY (giveaway_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS raffles (
@@ -77,7 +79,13 @@ CREATE TABLE IF NOT EXISTS raffles (
     required      TEXT,                 -- JSON: каналы, на которые надо быть подписанным
     status        TEXT NOT NULL,        -- active | delivering | done | cancelled
     members_n     INTEGER NOT NULL DEFAULT 0,
-    finished_at   INTEGER
+    finished_at   INTEGER,
+    prize_kind    TEXT NOT NULL DEFAULT 'gift',   -- gift | nft
+    items         TEXT,                 -- JSON: НФТ по местам
+    seed          TEXT,                 -- секретный ключ жеребьёвки (раскрывается в итогах)
+    commit_hash   TEXT,                 -- sha256(seed) - в посте с самого начала
+    check_url     TEXT,                 -- страница проверки результатов
+    draw_log      TEXT                  -- JSON: участники и ход жеребьёвки
 );
 CREATE TABLE IF NOT EXISTS raffle_members (
     raffle_id INTEGER NOT NULL,
@@ -89,6 +97,15 @@ CREATE TABLE IF NOT EXISTS raffle_members (
 );
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """
+
+
+# колонки, добавленные после первых версий: в старой базе их нет - добавляем
+MIGRATIONS = {
+    "giveaways": {"items": "TEXT"},
+    "giveaway_users": {"item": "TEXT"},
+    "raffles": {"prize_kind": "TEXT NOT NULL DEFAULT 'gift'", "items": "TEXT", "seed": "TEXT", "commit_hash": "TEXT",
+                "check_url": "TEXT", "draw_log": "TEXT"},
+}
 
 
 class Tx:
@@ -121,6 +138,11 @@ class Database:
         await self.conn.execute("PRAGMA journal_mode=WAL")
         await self.conn.execute("PRAGMA busy_timeout=5000")
         await self.conn.executescript(SCHEMA)
+        for table, cols in MIGRATIONS.items():
+            have = {r[1] for r in await self.conn.execute_fetchall(f"PRAGMA table_info({table})")}
+            for col, decl in cols.items():
+                if col not in have:
+                    await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     async def close(self) -> None:
         if self.conn:

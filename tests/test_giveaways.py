@@ -42,6 +42,7 @@ class FakeDB(Tx):
 class FakeGifter:
     def __init__(self):
         self.sent = []
+        self.nft = []
         self.fail = {}          # user_id -> [ошибки по очереди]
 
     async def buy_gift(self, gift_id, user_id, username, text="", hide_name=False, chat=None, msg_id=None,
@@ -50,6 +51,14 @@ class FakeGifter:
         if errs:
             raise errs.pop(0)
         self.sent.append(user_id)
+
+    async def transfer(self, item, user_id, username, chat=None, msg_id=None, name=None):
+        errs = self.fail.get(user_id) or self.fail.get(item["slug"])
+        if errs:
+            raise errs.pop(0)
+        self.sent.append(user_id)
+        self.nft.append((user_id, item["slug"]))
+        return item.get("fee", 0)
 
 
 class Notifier:

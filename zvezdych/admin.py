@@ -6,6 +6,7 @@
 import html
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 from aiogram import F, Router
@@ -465,7 +466,19 @@ class Admin:
             return await self.screen_raffles()
         acc = await gifter.status()
         stars = acc.get("stars")
-        cost = d["winners"] * d["gift"]["price"] if d["gift"] else 0
+        nft = d.get("prize_kind") == "nft"
+        if nft:
+            cost = sum(int(it.get("fee") or 0) for it in d["items"])
+            prize = "Призы — НФТ по местам:\n" + "\n".join(f"  {rf.place(i)} {esc(it['title'])}"
+                                                         for i, it in enumerate(d["items"], 1))
+            prize += f"\nКомиссия Telegram за передачу: <b>{cost}★</b>" + (f" (на релеере {stars}★)"
+                                                                           if stars is not None else "")
+            winners = len(d["items"])
+        else:
+            cost = d["winners"] * d["gift"]["price"] if d["gift"] else 0
+            prize = (f"Приз каждому: {esc(self.r.label(d))} · всего <b>{cost}★</b>"
+                     + (f" (на релеере {stars}★)" if stars is not None else ""))
+            winners = d["winners"]
         text = dr.plain_text(d["text"])
         subs = ", ".join(("@" + c["username"]) if c.get("username") else esc(c.get("title")) for c in d["required"])
         lines = ["🎲 <b>Новый розыгрыш</b>", "",
@@ -473,9 +486,8 @@ class Admin:
                  f"Фото: {'есть' if d.get('photo') else 'нет'}",
                  "Где: " + (f"<b>{esc(d['chat']['title'] or d['chat']['id'])}</b>" if d["chat"]
                             else "⚠️ не выбрано"),
-                 f"Победителей: <b>{d['winners']}</b>",
-                 f"Приз каждому: {esc(self.r.label(d))} · всего <b>{cost}★</b>"
-                 + (f" (на релеере {stars}★)" if stars is not None else ""),
+                 f"Победителей: <b>{winners}</b>",
+                 prize,
                  "Итоги: <b>" + esc(rf.when_text(self.r.ends_at(d))) + "</b>"
                  + ("" if d.get("ends_at") else f" ({rf.end_preset_text(rf.ENDS[d['end_i']])})"),
                  "Подписка: " + (subs or "не нужна"),
@@ -484,14 +496,62 @@ class Admin:
             lines.append("⚠️ На релеере пока не хватает звёзд на все призы — пополни до итогов.")
         if acc.get("state") != "ready":
             lines.append("⚠️ Релеер не подключён — подарки выдавать будет некому.")
-        rows = [[b("📍 Где публиковать", "rf:where"), b(f"🏆 Победителей: {d['winners']}", "rf:n")],
-                [b("🎁 Приз", "rf:gifts:0"),
+        rows = [[b("📍 Где публиковать", "rf:where"), b(f"🏆 Победителей: {winners}", "rf:n")],
+                [b("🎁 Приз", "rf:prize"),
                  b("⏰ " + (rf.end_preset_text(rf.ENDS[d["end_i"]]) if not d.get("ends_at") else "своё время"),
                    "rf:end")],
                 [b("🕒 Точное время", "rf:endset"), b(f"📢 Подписка ({len(d['required'])})", "rf:subs")],
                 [b("🔘 Текст кнопки", "rf:btn"), b("👁 Предпросмотр", "rf:prev")],
                 [b("✅ Опубликовать", "rf:go"), b("✖️ Отмена", "rf:x")]]
         return "\n".join(lines), kb(rows)
+
+    async def screen_rprize(self, uid: int):
+        d = self.rdrafts.get(uid)
+        if not d:
+            return await self.screen_raffles()
+        text = ("🎁 <b>Приз</b>\n\n🧸 <b>Обычный подарок</b> — релеер покупает его за звёзды, каждому победителю "
+                "одинаковый.\n💎 <b>НФТ</b> — релеер передаёт свои коллекционные подарки: выбери их по порядку, "
+                "1-й выбранный — за 1-е место и так далее. Победителей столько же, сколько НФТ.")
+        return text, kb([[b("🧸 Обычный подарок", "rf:gifts:0")], [b("💎 НФТ с релеера", "rf:nft:0")],
+                         [b("← Назад", "rf:d")]])
+
+    async def screen_rnft(self, uid: int, page: int, refresh: bool = False):
+        d = self.rdrafts.get(uid)
+        if not d:
+            return await self.screen_raffles()
+        if refresh or "_nfts" not in d:
+            busy = await self.r.reserved()
+            d["_nfts"] = [it for it in await gifter.nfts() if it["slug"] not in busy]
+        nfts = d["_nfts"]
+        if not nfts:
+            return ("💎 На релеере нет свободных НФТ. Перешли НФТ на аккаунт релеера и нажми «Обновить».",
+                    kb([[b("🔄 Обновить", "rf:nft:r")], [b("← Назад", "rf:prize")]]))
+        chosen = [it["slug"] for it in d.get("items") or []] if d.get("prize_kind") == "nft" else []
+        deadline = self.r.ends_at(d) or int(time.time())
+        per = 8
+        pages = (len(nfts) + per - 1) // per
+        page = max(0, min(page, pages - 1))
+        rows = []
+        for i in range(page * per, min(len(nfts), (page + 1) * per)):
+            it = nfts[i]
+            fee = f" · {it['fee']}★" if it.get("fee") else ""
+            if it["slug"] in chosen:
+                rows.append([b(f"{rf.place(chosen.index(it['slug']) + 1)} {it['title']}{fee}", f"rf:nt:{i}")])
+            elif it.get("can_transfer_at") and it["can_transfer_at"] > deadline:
+                rows.append([b(f"⏳ {it['title']} · до {when(it['can_transfer_at'])}", "rf:nftx")])
+            else:
+                rows.append([b(f"▫️ {it['title']}{fee}", f"rf:nt:{i}")])
+        nav = []
+        if page > 0:
+            nav.append(b("◀️", f"rf:nft:{page - 1}"))
+        if page < pages - 1:
+            nav.append(b("▶️", f"rf:nft:{page + 1}"))
+        rows += [nav, [b("🔄 Обновить", "rf:nft:r"), b(f"✅ Готово ({len(chosen)})", "rf:d")]]
+        text = (f"💎 <b>НФТ релеера</b> (стр. {page + 1}/{pages})\n\nНажимай по порядку мест: первый — 🥇, "
+                "второй — 🥈… Повторное нажатие убирает. ⏳ — Telegram ещё не даёт передать этот НФТ к итогам. "
+                "Цена в ★ — комиссия Telegram за передачу.\n\nВыбрано: " + (str(len(chosen)) if chosen else "ничего"))
+        d["_nft_page"] = page
+        return text, kb(rows)
 
     async def screen_rsubs(self, uid: int):
         d = self.rdrafts.get(uid)
@@ -596,6 +656,9 @@ class Admin:
             text, markup = await self.screen_rdraft(uid)
             await cq.message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
             return None
+        if data == "rf:n" and d.get("prize_kind") == "nft":
+            await cq.answer("Победителей столько же, сколько выбрано НФТ — меняй в «🎁 Приз»", show_alert=True)
+            return None
         if data in ("rf:n", "rf:endset", "rf:btn", "rf:subadd"):
             kind, prompt = {
                 "rf:n": ("rf_n", f"Сколько победителей? (1–{rf.MAX_WINNERS})"),
@@ -617,6 +680,29 @@ class Admin:
             g = next((x for x in await self.d.catalog() if x["id"] == data[8:]), None)
             if g:
                 d["gift"] = g
+                d["prize_kind"], d["items"] = "gift", []
+        elif data == "rf:prize":
+            return await self.screen_rprize(uid)
+        elif data == "rf:nft:r":
+            return await self.screen_rnft(uid, d.get("_nft_page", 0), refresh=True)
+        elif data.startswith("rf:nft:"):
+            return await self.screen_rnft(uid, int(data[7:]))
+        elif data == "rf:nftx":
+            await cq.answer("Этот НФТ Telegram разрешит передать позже, чем подводятся итоги", show_alert=True)
+            return None
+        elif data.startswith("rf:nt:"):
+            i = int(data[6:])
+            nfts = d.get("_nfts") or []
+            if 0 <= i < len(nfts):
+                items = list(d.get("items") or []) if d.get("prize_kind") == "nft" else []
+                slug = nfts[i]["slug"]
+                if any(it["slug"] == slug for it in items):
+                    items = [it for it in items if it["slug"] != slug]
+                elif len(items) < rf.MAX_NFT:
+                    items.append(dict(nfts[i]))
+                d["items"] = items
+                d["prize_kind"] = "nft" if items else "gift"
+            return await self.screen_rnft(uid, d.get("_nft_page", 0))
         elif data == "rf:subs":
             return await self.screen_rsubs(uid)
         elif data.startswith("rf:subdel:"):
@@ -666,6 +752,7 @@ class Admin:
                 chat = {"id": c["id"], "title": c.get("title"), "username": c.get("username"), "type": "supergroup"}
             self.rdrafts[uid] = {"text": tpl, "photo": message.photo[-1].file_id if message.photo else None,
                                  "chat": chat, "winners": 1, "gift": await self.default_gift(),
+                                 "prize_kind": "gift", "items": [],
                                  "end_i": rf.DEFAULT_END, "ends_at": None, "required": [], "button": "🎉 Участвовать"}
         else:
             d = self.rdrafts.get(uid)

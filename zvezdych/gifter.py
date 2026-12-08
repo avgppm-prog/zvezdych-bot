@@ -33,7 +33,7 @@ class SendError(Exception):
     """Подарить не получилось.
 
     kind: wait - Telegram просит подождать (wait секунд); peer - релеер не может найти получателя;
-    funds - не хватает звёзд; refused - получатель не принимает подарки; gone - подарка больше нет в продаже;
+    funds - не хватает звёзд; nft - НФТ нельзя передать (нет на релеере / ещё рано); refused - получатель не принимает подарки; gone - подарка больше нет в продаже;
     account - релеер не подключён; other - всё остальное. unclear=True - ответа нет, подарок мог и уйти.
     """
 
@@ -76,9 +76,24 @@ def send_error(e: Exception) -> SendError:
         return SendError("peer", "Релеер не может найти получателя")
     if any(k in code for k in ("STARGIFT_NOT_FOUND", "STARGIFT_INVALID", "STARGIFT_SOLD_OUT", "GIFT_SOLD_OUT")):
         return SendError("gone", "Такого подарка больше нет в продаже")
+    if "TRANSFER_TOO_EARLY" in code or "TOO_EARLY" in code:
+        return SendError("nft", "Этот НФТ пока нельзя передать (Telegram держит его после получения)")
+    if any(k in code for k in ("STARGIFT_OWNER_INVALID", "SAVED_ID_EMPTY", "STARGIFT_SLUG_INVALID")):
+        return SendError("nft", "НФТ больше нет на релеере")
     if any(k in code for k in ("PRIVACY", "DISALLOWED", "USAGE_LIMITED", "NOT_ACCEPT")):
         return SendError("refused", "Получатель не принимает такие подарки")
     return SendError("other", "Telegram: " + code)
+
+
+def _ts(value) -> int | None:
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(value.timestamp())
+    except (AttributeError, OverflowError, ValueError):
+        return None
 
 
 def has_photo(m) -> bool:
@@ -228,6 +243,83 @@ class Gifter:
                 return None
         return None
 
+    async def _resolve(self, client, user_id: int, username: str | None, chat, msg_id: int | None, name: str | None):
+        peer = await self._peer(client, user_id, username)
+        if peer is None and chat is not None and msg_id:
+            peer = await self._peer_from_chat(client, chat, msg_id, user_id)
+        if peer is None and chat is not None and not msg_id:
+            peer = await self._peer_search(client, chat, user_id, name, username)
+        if peer is None:
+            raise SendError("peer", "Релеер не может найти получателя (добавьте релеер в чат)")
+        return peer
+
+    async def nfts(self) -> list[dict]:
+        """НФТ (уникальные подарки) на релеере: slug, title, msg_id, can_transfer_at, transfer_stars."""
+        from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+        from telethon.tl.types import InputPeerSelf, StarGiftUnique
+
+        async with self.lock:
+            client = await self._ready()
+            if client is None:
+                raise ApiError("account", "Релеер не подключён (scripts/login.py)")
+            items, offset = [], ""
+            try:
+                for _ in range(30):
+                    res = await client(GetSavedStarGiftsRequest(peer=InputPeerSelf(), offset=offset, limit=100))
+                    for sg in res.gifts:
+                        g = sg.gift
+                        if not isinstance(g, StarGiftUnique) or not g.slug:
+                            continue
+                        items.append({"slug": g.slug, "title": f"{g.title} #{g.num}", "msg_id": sg.msg_id,
+                                      "can_transfer_at": _ts(getattr(sg, "can_transfer_at", None)),
+                                      "fee": int(getattr(sg, "transfer_stars", 0) or 0)})
+                    offset = res.next_offset
+                    if not offset or not res.gifts:
+                        break
+            except Exception as e:  # noqa: BLE001
+                log.info("nfts: %s", error_code(e))
+                raise ApiError("nfts", "Не получилось загрузить НФТ релеера, попробуйте позже")
+        return items
+
+    async def transfer(self, item: dict, user_id: int, username: str | None, chat=None, msg_id: int | None = None,
+                       name: str | None = None) -> int:
+        """Передаёт НФТ релеера человеку. item: slug, msg_id, fee. Возвращает уплаченную комиссию."""
+        from telethon.tl.functions.payments import (GetPaymentFormRequest, SendStarsFormRequest,
+                                                    TransferStarGiftRequest)
+        from telethon.tl.types import InputInvoiceStarGiftTransfer, InputSavedStarGiftSlug, InputSavedStarGiftUser
+
+        async with self.lock:
+            client = await self._ready()
+            if client is None:
+                raise SendError("account", "Релеер не подключён (scripts/login.py)")
+            peer = await self._resolve(client, user_id, username, chat, msg_id, name)
+            gift = InputSavedStarGiftUser(msg_id=item["msg_id"]) if item.get("msg_id") else \
+                InputSavedStarGiftSlug(slug=item["slug"])
+            fee = int(item.get("fee") or 0)
+
+            async def paid() -> None:
+                invoice = InputInvoiceStarGiftTransfer(stargift=gift, to_id=peer)
+                form = await client(GetPaymentFormRequest(invoice=invoice))
+                await client(SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
+
+            try:
+                if fee > 0:
+                    await paid()
+                else:
+                    try:
+                        await client(TransferStarGiftRequest(stargift=gift, to_id=peer))
+                        fee = 0
+                    except Exception as e:  # noqa: BLE001
+                        if "PAYMENT_REQUIRED" not in (getattr(e, "message", None) or str(e)).upper():
+                            raise
+                        await paid()        # бесплатно нельзя - Telegram берёт комиссию звёздами
+            except SendError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise send_error(e) from e
+        self.cache = None
+        return fee
+
     async def buy_gift(self, gift_id: int, user_id: int, username: str | None, text: str = "",
                        hide_name: bool = False, chat=None, msg_id: int | None = None, name: str | None = None) -> None:
         """Покупает обычный подарок Telegram за звёзды релеера и дарит человеку. Не вышло - SendError."""
@@ -238,13 +330,7 @@ class Gifter:
             client = await self._ready()
             if client is None:
                 raise SendError("account", "Релеер не подключён (scripts/login.py)")
-            peer = await self._peer(client, user_id, username)
-            if peer is None and chat is not None and msg_id:
-                peer = await self._peer_from_chat(client, chat, msg_id, user_id)
-            if peer is None and chat is not None and not msg_id:
-                peer = await self._peer_search(client, chat, user_id, name, username)
-            if peer is None:
-                raise SendError("peer", "Релеер не может найти получателя (добавьте релеер в чат)")
+            peer = await self._resolve(client, user_id, username, chat, msg_id, name)
             invoice = InputInvoiceStarGift(
                 peer=peer, gift_id=int(gift_id), hide_name=bool(hide_name) or None,
                 message=TextWithEntities(text=text[:128], entities=[]) if text else None)

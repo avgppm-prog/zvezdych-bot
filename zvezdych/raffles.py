@@ -1,19 +1,24 @@
-"""Розыгрыши: пост с кнопкой «Участвовать» в канале или чате -> в назначенное время (или по кнопке владельца)
-случайные победители -> релеер дарит им подарки -> итоги ответом на пост.
+"""Розыгрыши: пост с кнопкой «Участвовать (N)» в канале или чате -> в назначенное время (или по кнопке владельца)
+случайные победители -> релеер дарит им подарки или передаёт НФТ -> итоги дописываются внизу того же поста,
+кнопка со счётчиком остаётся, рядом появляется «🔍 Проверить результаты».
 
 - Участвовать можно один раз; боты не участвуют. Если заданы каналы для подписки - бот проверяет подписку при
   нажатии и ещё раз при подведении итогов (отписавшиеся выбывают).
-- Победители выбираются криптостойким генератором (random.SystemRandom). Кроме победителей выбираются запасные:
-  если победителю нельзя подарить подарок (не принимает подарки, релеер его не нашёл), подарок уходит следующему.
+- Честная жеребьёвка, которую можно проверить: при публикации бот загадывает секретный ключ и сразу пишет в посте
+  его хэш sha256. На итогах ключ раскрывается; участники нумеруются по порядку вступления, хэш списка L, на шаге k
+  выбирается позиция int(sha256("ключ:L:k")) mod (сколько осталось). Ключ, список и ход жеребьёвки - на странице
+  проверки (telegra.ph), пересчитать может кто угодно. Кроме победителей выбираются запасные: если победителю нельзя
+  выдать приз (не принимает подарки, релеер его не нашёл), приз уходит следующему по жеребьёвке.
 - Выдача - через общую очередь раздач (паузы между подарками, ожидание на «подождите» от Telegram,
   продолжение после перезапуска). Итоги публикуются, когда подарки выданы.
 """
 import asyncio
+import hashlib
 import html
 import json
 import logging
-import random
 import re
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -23,12 +28,48 @@ from .errors import ApiError
 
 log = logging.getLogger(__name__)
 MSK = timezone(timedelta(hours=3))
-SYSRAND = random.SystemRandom()
 ENDS = [3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 3 * 86400, 7 * 86400, 0]     # 0 - итоги вручную
 DEFAULT_END = 4
 MEMBER_OK = ("creator", "administrator", "member")
 MAX_WINNERS = 500
+MAX_NFT = 30
 TAGS_PREMIUM = re.compile(r"</?tg-emoji[^>]*>")
+TAGS = re.compile(r"<[^>]+>")
+PLACES = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def list_hash(ids: list[int]) -> str:
+    return sha("\n".join(str(i) for i in ids))
+
+
+def pick_index(seed: str, lhash: str, k: int, left: int) -> int:
+    """Шаг жеребьёвки: позиция в списке оставшихся участников."""
+    return int(sha(f"{seed}:{lhash}:{k}"), 16) % left
+
+
+def place(i: int) -> str:
+    return PLACES.get(i, f"{i}.")
+
+
+def tg_len(html_text: str) -> int:
+    """Длина текста так, как её считает Telegram (без тегов)."""
+    return len(html.unescape(TAGS.sub("", html_text)))
+
+
+def nft_link(item: dict) -> str:
+    return f'<a href="https://t.me/nft/{esc(item["slug"])}">{esc(item["title"])}</a>'
+
+
+def prize_text(r: dict) -> str:
+    """Подпись приза для поста."""
+    if r.get("prize_kind") == "nft":
+        items = r["items"] if isinstance(r.get("items"), list) else json.loads(r.get("items") or "[]")
+        return "🎁 Призы:\n" + "\n".join(f"{place(i)} {nft_link(it)}" for i, it in enumerate(items, 1))
+    return f"🎁 Приз: {esc(r['label'])} каждому"
 
 
 def esc(x) -> str:
@@ -100,9 +141,12 @@ def post_link(chat_id: int, username: str | None, message_id: int | None) -> str
     return f"https://t.me/c/{cid[4:] if cid.startswith('-100') else cid.lstrip('-')}/{message_id}"
 
 
-def footer(winners: int, label: str, ends_at: int | None) -> str:
-    return (f"\n\n🏆 Победителей: <b>{winners}</b>\n🎁 Приз: {esc(label)}\n"
-            f"⏰ Итоги: <b>{esc(when_text(ends_at))}</b>")
+def footer(r: dict, ends_at: int | None, commit: str | None) -> str:
+    out = (f"\n\n🏆 Победителей: <b>{r['winners']}</b>\n{prize_text(r)}\n"
+           f"⏰ Итоги: <b>{esc(when_text(ends_at))}</b>")
+    if commit:
+        out += f"\n🔐 Хэш жеребьёвки: <code>{commit}</code>"
+    return out
 
 
 def mention(u: dict) -> str:
@@ -112,24 +156,26 @@ def mention(u: dict) -> str:
 
 
 class Raffles:
-    def __init__(self, db, bot, giveaways: gw.Giveaways, notifier=None, rng=SYSRAND):
+    def __init__(self, db, bot, giveaways: gw.Giveaways, notifier=None, telegraph=None):
         self.db = db
+        self.telegraph = telegraph               # страница проверки результатов (checkpage.Telegraph)
         self.bot = bot
         self.g = giveaways
         self.notifier = notifier
-        self.rng = rng
         self.dirty: set[int] = set()             # у каких постов обновить счётчик на кнопке
         self.drawing: set[int] = set()
         giveaways.hooks.append(self.on_delivered)
 
     # ---------- пост ----------
 
-    def keyboard(self, r: dict, count: int | None = None):
+    def keyboard(self, r: dict):
+        """Кнопка участия со счётчиком (остаётся и после итогов), каналы для подписки, ссылка на проверку."""
         from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-        n = r.get("members_n", 0) if count is None else count
-        rows = [[InlineKeyboardButton(text=f"{r['button']} ({n})" if n else r["button"],
+        rows = [[InlineKeyboardButton(text=f"{r['button']} ({r.get('members_n') or 0})",
                                       callback_data=f"rj:{r['id']}")]]
+        if r.get("check_url"):
+            rows.append([InlineKeyboardButton(text="🔍 Проверить результаты", url=r["check_url"])])
         for ch in json.loads(r.get("required") or "[]"):
             url = ch.get("url") or (f"https://t.me/{ch['username']}" if ch.get("username") else "")
             if url:
@@ -154,14 +200,36 @@ class Raffles:
         raise ApiError("send", "Не получилось отправить пост")
 
     async def preview(self, chat_id: int, d: dict) -> None:
-        body = dr.render_html(d["text"], {}) + footer(d["winners"], self.label(d), self.ends_at(d))
+        body = dr.render_html(d["text"], {}) + footer(self._prize_row(d), self.ends_at(d), "0" * 64)
         fake = {"id": 0, "button": d["button"], "members_n": 0, "required": json.dumps(d["required"])}
         await self._send(chat_id, body, d.get("photo"), self.keyboard(fake))
 
     @staticmethod
     def label(d: dict) -> str:
+        if d.get("prize_kind") == "nft":
+            return "💎 НФТ"
         g = d["gift"]
         return f"{g['emoji']} {g['price']}★" if g else "—"
+
+    def _prize_row(self, d: dict) -> dict:
+        nft = d.get("prize_kind") == "nft"
+        return {"winners": len(d.get("items") or []) if nft else int(d["winners"]), "prize_kind": d.get("prize_kind"),
+                "items": d.get("items") or [], "label": self.label(d)}
+
+    async def reserved(self) -> set[str]:
+        """НФТ, уже обещанные в идущих розыгрышах (и ещё не переданные) - их нельзя ставить второй раз."""
+        out = set()
+        for r in await self.db.all("SELECT id, items FROM raffles WHERE prize_kind = 'nft' "
+                                   "AND status IN ('active', 'delivering')"):
+            sent = await self._delivered_items(r["id"])
+            out |= {it["slug"] for it in json.loads(r["items"] or "[]") if it["slug"] not in sent}
+        return out
+
+    async def _delivered_items(self, rid: int) -> set[str]:
+        rows = await self.db.all("SELECT u.item FROM giveaway_users u JOIN giveaways g ON g.id = u.giveaway_id "
+                                 "WHERE g.post_key = ? AND u.status IN ('sent', 'unclear') AND u.item IS NOT NULL",
+                                 (f"raffle/{rid}",))
+        return {r["item"] for r in rows}
 
     @staticmethod
     def ends_at(d: dict) -> int | None:
@@ -171,24 +239,37 @@ class Raffles:
         return int(time.time() + sec) if sec else None
 
     async def publish(self, d: dict, owner_id: int) -> dict:
-        """d: text (шаблон), photo, chat{id,title,username}, button, winners, gift, end_i | ends_at, required."""
+        """d: text (шаблон), photo, chat{id,title,username}, button, winners, gift | prize_kind=nft + items,
+        end_i | ends_at, required."""
         if not d.get("chat"):
             raise ApiError("no_chat", "Выбери, где публиковать розыгрыш")
-        if not d.get("gift"):
+        nft = d.get("prize_kind") == "nft"
+        if nft:
+            items = d.get("items") or []
+            if not items:
+                raise ApiError("no_gift", "Выбери НФТ для призов")
+            busy = await self.reserved() & {it["slug"] for it in items}
+            if busy:
+                raise ApiError("busy", "Часть НФТ уже стоит призом в другом розыгрыше")
+        elif not d.get("gift"):
             raise ApiError("no_gift", "Выбери приз")
-        if not 1 <= int(d["winners"]) <= MAX_WINNERS:
+        row = self._prize_row(d)
+        if not 1 <= row["winners"] <= MAX_WINNERS:
             raise ApiError("invalid", f"Победителей - от 1 до {MAX_WINNERS}")
         ends_at = self.ends_at(d)
-        g = d["gift"]
-        body = dr.render_html(d["text"], {}) + footer(d["winners"], self.label(d), ends_at)
+        seed = secrets.token_hex(32)
+        commit = sha(seed)
+        g = d.get("gift") or {"id": "nft", "price": 0}
+        body = dr.render_html(d["text"], {}) + footer(row, ends_at, commit)
         async with self.db.tx() as tx:
             cur = await tx.run(
                 "INSERT INTO raffles(created_at, owner_id, chat_id, chat_title, chat_username, post_html, photo, "
-                "button, winners, gift_id, label, price, ends_at, required, status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active')",
+                "button, winners, gift_id, label, price, ends_at, required, status, prize_kind, items, seed, "
+                "commit_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?)",
                 (int(time.time()), owner_id, d["chat"]["id"], d["chat"].get("title"), d["chat"].get("username"), body,
-                 d.get("photo"), d["button"], int(d["winners"]), str(g["id"]), self.label(d), int(g["price"]), ends_at,
-                 json.dumps(d["required"], ensure_ascii=False)))
+                 d.get("photo"), d["button"], row["winners"], str(g["id"]), self.label(d), int(g["price"]), ends_at,
+                 json.dumps(d["required"], ensure_ascii=False), "nft" if nft else "gift",
+                 json.dumps(d["items"], ensure_ascii=False) if nft else None, seed, commit))
             rid = cur.lastrowid
         r = await self.get(rid)
         try:
@@ -209,9 +290,11 @@ class Raffles:
     async def recent(self, n: int = 6) -> list[dict]:
         return await self.db.all("SELECT * FROM raffles ORDER BY (status = 'active') DESC, id DESC LIMIT ?", (n,))
 
-    async def _edit_post(self, r: dict, extra: str = "", markup=None) -> None:
+    async def _edit_post(self, r: dict, extra: str = "") -> bool:
+        """Пост остаётся как был, внизу - extra; кнопка со счётчиком остаётся."""
         if not r.get("message_id"):
-            return
+            return False
+        markup = self.keyboard(r)
         try:
             if r.get("photo"):
                 await self.bot.edit_message_caption(chat_id=r["chat_id"], message_id=r["message_id"],
@@ -223,6 +306,8 @@ class Raffles:
                                                  reply_markup=markup, disable_web_page_preview=True)
         except Exception as e:  # noqa: BLE001 - пост удалили или текст не изменился
             log.info("raffle #%s edit: %s", r["id"], type(e).__name__)
+            return "not modified" in str(e)
+        return True
 
     # ---------- участие ----------
 
@@ -276,8 +361,15 @@ class Raffles:
 
     # ---------- итоги ----------
 
+    def _deliver_args(self, r: dict, users: list[dict], count: int, items: list | None) -> dict:
+        return {"link": post_link(r["chat_id"], r["chat_username"], r["message_id"]) or "-",
+                "key": f"raffle/{r['id']}", "title": r["chat_title"], "chat_id": r["chat_id"], "users": users,
+                "count": count, "mode": "first", "label": r["label"], "items": items,
+                "gift": {"id": r["gift_id"], "emoji": r["label"].split(" ")[0], "price": r["price"]},
+                "delay": gw.DELAYS[0]}
+
     async def draw(self, rid: int) -> dict:
-        """Выбрать победителей и запустить выдачу подарков."""
+        """Жеребьёвка (проверяемая) и запуск выдачи призов."""
         if rid in self.drawing:
             raise ApiError("busy", "Итоги уже подводятся")
         r = await self.get(rid)
@@ -285,44 +377,57 @@ class Raffles:
             raise ApiError("not_active", "Розыгрыш уже не идёт")
         self.drawing.add(rid)
         try:
+            if not r["seed"]:           # розыгрыш из старой версии без хэша в посте
+                await self.db.run("UPDATE raffles SET seed = ? WHERE id = ?", (secrets.token_hex(32), rid))
+                r = await self.get(rid)
             await self.db.run("UPDATE raffles SET status = 'delivering' WHERE id = ?", (rid,))
             members = await self.db.all("SELECT * FROM raffle_members WHERE raffle_id = ? ORDER BY joined_at, user_id",
                                         (rid,))
-            self.rng.shuffle(members)
+            ids = [m["user_id"] for m in members]
+            lh = list_hash(ids)
             need = r["winners"] + max(5, r["winners"])            # победители + запасные
-            picked = []
-            for m in members:
-                if len(picked) >= need:
-                    break
-                if r["required"] and r["required"] != "[]" and await self.subscribed(r, m["user_id"]):
-                    continue                                       # отписался до итогов
-                picked.append({"user_id": m["user_id"], "username": m["username"], "name": m["name"], "msg_id": None})
-            await self._edit_post(r, f"\n\n✅ <b>Розыгрыш завершён.</b> Участников: {len(members)}. "
-                                     "Подарки отправляются победителям — итоги ниже.")
+            has_subs = bool(json.loads(r["required"] or "[]"))
+            left = list(range(len(members)))
+            picks, picked, k = [], [], 0
+            while left and len(picked) < need:
+                i = left.pop(pick_index(r["seed"], lh, k, len(left)))
+                m = members[i]
+                ok = not (has_subs and await self.subscribed(r, m["user_id"]))
+                picks.append({"k": k, "n": i + 1, "user_id": m["user_id"], "ok": ok})
+                if ok:
+                    picked.append({"user_id": m["user_id"], "username": m["username"], "name": m["name"],
+                                   "msg_id": None})
+                k += 1
+            log_json = json.dumps({"list_hash": lh, "picks": picks})
+            await self.db.run("UPDATE raffles SET draw_log = ?, members_n = ? WHERE id = ?",
+                              (log_json, len(members), rid))
+            r = await self.get(rid)
+            await self._edit_post(r, "\n\n⏳ <b>Подводим итоги…</b>")
             if not picked:
-                await self._close(r, "done")
-                await self._reply(r, "😔 Розыгрыш завершён, но участников не было.")
-                await self._dm(r, f"Розыгрыш #{rid}: участников не было, призы не выданы.")
-                return r
-            await self.g.create({"link": post_link(r["chat_id"], r["chat_username"], r["message_id"]) or "-",
-                                 "key": f"raffle/{rid}", "title": r["chat_title"], "chat_id": r["chat_id"],
-                                 "users": picked, "count": r["winners"], "mode": "first",
-                                 "gift": {"id": r["gift_id"], "emoji": r["label"].split(" ")[0], "price": r["price"]},
-                                 "delay": gw.DELAYS[0]}, r["owner_id"])
+                await self.on_finished(rid, force=True)
+                return await self.get(rid)
+            items = json.loads(r["items"] or "null") if r["prize_kind"] == "nft" else None
+            await self.g.create(self._deliver_args(r, picked, r["winners"], items), r["owner_id"])
             log.info("raffle #%s: %d members, %d picked", rid, len(members), len(picked))
             return await self.get(rid)
         finally:
             self.drawing.discard(rid)
 
     async def redeliver(self, rid: int) -> None:
-        """Выдача прервалась (кончились звёзды) - довыдать оставшимся из тех же запасных."""
+        """Выдача прервалась (кончились звёзды, НФТ не передался) - довыдать оставшиеся призы по жеребьёвке."""
         r = await self.get(rid)
         if not r or r["status"] != "delivering":
             raise ApiError("not_delivering", "Довыдавать нечего")
         if await self.db.one("SELECT 1 FROM giveaways WHERE post_key = ? AND status = 'running'", (f"raffle/{rid}",)):
             raise ApiError("busy", "Выдача по этому розыгрышу ещё идёт")
         got = await self.g.received(f"raffle/{rid}")
-        left = r["winners"] - len(got)
+        items = None
+        if r["prize_kind"] == "nft":
+            done = await self._delivered_items(rid)
+            items = [it for it in json.loads(r["items"] or "[]") if it["slug"] not in done]
+            left = len(items)
+        else:
+            left = r["winners"] - len(got)
         if left <= 0:
             await self.on_finished(rid)
             return
@@ -334,11 +439,7 @@ class Raffles:
                  if x["user_id"] not in got]
         if not users:
             raise ApiError("empty", "Запасные участники закончились")
-        await self.g.create({"link": post_link(r["chat_id"], r["chat_username"], r["message_id"]) or "-",
-                             "key": f"raffle/{rid}", "title": r["chat_title"], "chat_id": r["chat_id"], "users": users,
-                             "count": left, "mode": "first",
-                             "gift": {"id": r["gift_id"], "emoji": r["label"].split(" ")[0], "price": r["price"]},
-                             "delay": gw.DELAYS[0]}, r["owner_id"])
+        await self.g.create(self._deliver_args(r, users, left, items), r["owner_id"])
 
     @staticmethod
     def _raffle_of(g: dict | None) -> int | None:
@@ -352,25 +453,114 @@ class Raffles:
         if rid is None:
             return
         if g["status"] == "failed":
-            return          # владельцу пришёл отчёт; после пополнения - «Довыдать» в админке
+            return          # владельцу пришёл отчёт; после исправления - «Довыдать» в админке
         await self.on_finished(rid)
 
-    async def on_finished(self, rid: int) -> None:
+    async def results(self, rid: int) -> list[dict]:
+        """Кто получил приз, по порядку выдачи: user_id, username, name, item (slug НФТ), status."""
+        return await self.db.all(
+            "SELECT u.user_id, u.username, u.name, u.item, u.status, MIN(u.pos) pos FROM giveaway_users u "
+            "JOIN giveaways g ON g.id = u.giveaway_id WHERE g.post_key = ? AND u.status IN ('sent', 'unclear') "
+            "GROUP BY u.user_id ORDER BY MIN(COALESCE(u.sent_at, 9e18)), MIN(g.id), pos", (f"raffle/{rid}",))
+
+    def _results_block(self, r: dict, winners: list[dict], limit: int) -> str:
+        """Итоги внизу поста; не влезают целиком - сколько влезет и «остальные - по ссылке»."""
+        items = {it["slug"]: it for it in json.loads(r["items"] or "[]")} if r["prize_kind"] == "nft" else {}
+        head = f"\n\n🏁 <b>Итоги</b> · участников: {r['members_n']}"
+        if not winners:
+            return head + "\nПобедителей нет — участников не было." if not r["members_n"] else \
+                head + "\nПризы выдать не удалось — организатор разберётся."
+        lines = []
+        for i, w in enumerate(winners, 1):
+            prize = nft_link(items[w["item"]]) if w.get("item") in items else esc(r["label"])
+            lines.append(f"{place(i)} {mention(w)} — {prize}")
+        tail = "\n🎁 Призы отправлены. Поздравляем!"
+        base = tg_len(r["post_html"])
+        for n in range(len(lines), -1, -1):
+            more = f"\n…и ещё {len(lines) - n} — все победители по кнопке «Проверить результаты»" \
+                if n < len(lines) else ""
+            block = head + "\n" + "\n".join(lines[:n]) + more + tail
+            if base + tg_len(block) <= limit:
+                return block
+        return ""
+
+    async def on_finished(self, rid: int, force: bool = False) -> None:
         r = await self.get(rid)
         if not r or r["status"] != "delivering":
             return
-        winners = await self.db.all(
-            "SELECT u.user_id, u.username, u.name, MIN(u.pos) pos FROM giveaway_users u JOIN giveaways g "
-            "ON g.id = u.giveaway_id WHERE g.post_key = ? AND u.status IN ('sent', 'unclear') GROUP BY u.user_id "
-            "ORDER BY MIN(g.id), pos", (f"raffle/{rid}",))
-        if winners:
-            lines = ["🏆 <b>Итоги розыгрыша!</b>", "", "Победители:"]
-            lines += [f"{i}. {mention(w)} — {esc(r['label'])}" for i, w in enumerate(winners, 1)]
-            lines += ["", "🎁 Подарки уже отправлены. Поздравляем!"]
-        else:
-            lines = ["😔 Розыгрыш завершён, но подарки выдать не удалось — организатор разберётся."]
-        await self._reply(r, "\n".join(lines))
+        winners = await self.results(rid)
+        try:
+            url = await self.check_page(r, winners)
+            await self.db.run("UPDATE raffles SET check_url = ? WHERE id = ?", (url, rid))
+        except Exception as e:  # noqa: BLE001 - без страницы проверки итоги всё равно публикуем
+            log.warning("raffle #%s check page: %s", rid, e)
         await self._close(r, "done")
+        r = await self.get(rid)
+        block = self._results_block(r, winners, 1024 if r.get("photo") else 4096)
+        if not block or not await self._edit_post(r, block):
+            # пост удалён или итоги не влезают - отдельным сообщением ответом на пост
+            await self._reply(r, self._results_block({**r, "post_html": ""}, winners, 4096).strip())
+        await self._dm(r, f"🏁 Итоги розыгрыша #{rid} опубликованы. Победителей: {len(winners)}."
+                          + (f"\nПроверка: {r['check_url']}" if r.get("check_url") else ""))
+
+    async def check_page(self, r: dict, winners: list[dict]) -> str:
+        """Страница проверки: ключ, хэши, правило, ход жеребьёвки, кто получил, все участники."""
+        from . import checkpage as cp
+
+        if self.telegraph is None:
+            raise RuntimeError("telegraph off")
+        members = await self.db.all("SELECT * FROM raffle_members WHERE raffle_id = ? ORDER BY joined_at, user_id",
+                                    (r["id"],))
+        log_ = json.loads(r["draw_log"] or "{}")
+        num = {m["user_id"]: i for i, m in enumerate(members, 1)}
+
+        def who(u: dict) -> str:
+            return " ".join(x for x in [u.get("name") or "", ("@" + u["username"]) if u.get("username") else ""] if x)
+
+        items = {it["slug"]: it for it in json.loads(r["items"] or "[]")} if r["prize_kind"] == "nft" else {}
+        got = {w["user_id"]: w for w in winners}
+        status = {u["user_id"]: u for u in await self.db.all(
+            "SELECT u.user_id, u.status, u.error FROM giveaway_users u JOIN giveaways g ON g.id = u.giveaway_id "
+            "WHERE g.post_key = ? ORDER BY g.id", (f"raffle/{r['id']}",))}
+        steps = []
+        for st in log_.get("picks", []):
+            uid = st["user_id"]
+            if not st["ok"]:
+                res = "не подписан на каналы — выбыл"
+            elif uid in got:
+                res = "🏆 получил приз"
+            elif uid in status and status[uid]["status"] == "failed":
+                res = "пропущен: " + (status[uid]["error"] or "приз не выдался")
+            else:
+                res = "запасной"
+            steps.append(f"шаг {st['k']}: №{st['n']} (id {uid}) — {res}")
+        link = post_link(r["chat_id"], r["chat_username"], r["message_id"])
+        prize_lines = [f"{place(i)} {who(w)} (id {w['user_id']}, №{num.get(w['user_id'], '?')})"
+                       + (f" — {items[w['item']]['title']}" if w.get("item") in items else f" — {r['label']}")
+                       for i, w in enumerate(winners, 1)]
+        head = [
+            cp.p("Розыгрыш в ", cp.a(r["chat_title"] or "Telegram", link) if link else (r["chat_title"] or ""),
+                 f". Итоги: {when_text(r['finished_at'] or int(time.time()))}. Участников: {len(members)}, "
+                 f"призовых мест: {r['winners']}."),
+            cp.h("Победители"), cp.lines(prize_lines),
+            cp.h("Как проверить"),
+            cp.p("1. До итогов в посте был опубликован хэш жеребьёвки. Проверьте, что sha256 от ключа ниже "
+                 "совпадает с ним — значит, ключ не меняли после публикации."),
+            cp.p("Хэш из поста: ", {"tag": "code", "children": [r["commit_hash"] or ""]}),
+            cp.p("Ключ: ", {"tag": "code", "children": [r["seed"] or ""]}),
+            cp.p("2. Участники пронумерованы по порядку вступления (список внизу). L = sha256 от их id, "
+                 "записанных через перевод строки: ", {"tag": "code", "children": [log_.get("list_hash", "")]}),
+            cp.p("3. На шаге k (с 0) из оставшихся выбирается позиция int(sha256(\"ключ:L:k\"), 16) mod "
+                 "(сколько осталось), участник убирается из списка. Первые подходящие — победители, дальше — "
+                 "запасные на случай, если приз выдать нельзя."),
+            cp.pre("import hashlib\nh = lambda s: hashlib.sha256(s.encode()).hexdigest()\n"
+                   "ids = [...]  # id участников по порядку\nKEY = '...'\nL = h('\\n'.join(map(str, ids)))\n"
+                   "left = list(range(len(ids)))\nfor k in range(STEPS):\n"
+                   "    i = left.pop(int(h(f'{KEY}:{L}:{k}'), 16) % len(left))\n    print(k, i + 1, ids[i])"),
+            cp.h("Ход жеребьёвки"), cp.lines(steps),
+        ]
+        member_lines = [f"{i}. {who(m) or 'участник'} — id {m['user_id']}" for i, m in enumerate(members, 1)]
+        return await self.telegraph.publish(f"Итоги розыгрыша #{r['id']} — Звёздыч", head, member_lines)
 
     async def cancel(self, rid: int) -> None:
         r = await self.get(rid)

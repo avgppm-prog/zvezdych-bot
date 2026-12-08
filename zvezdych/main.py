@@ -13,6 +13,7 @@ from .db import Database
 from .drops import ChatDrops
 from .gifter import gifter
 from .giveaways import Giveaways
+from .checkpage import Telegraph
 from .raffles import Raffles
 
 log = logging.getLogger("zvezdych")
@@ -117,7 +118,7 @@ async def main() -> None:
     drops = ChatDrops(db, bot, Notifier(bot), owner_ids=lambda: config.OWNER_IDS)
     await drops.load()
     giveaways = Giveaways(db, Notifier(bot))
-    raffles = Raffles(db, bot, giveaways, Notifier(bot))
+    raffles = Raffles(db, bot, giveaways, Notifier(bot), Telegraph(db))
     if config.CHAT and not drops._chat_id():
         try:
             chat = await bot.get_chat(int(config.CHAT) if config.CHAT.lstrip("-").isdigit() else config.CHAT)
