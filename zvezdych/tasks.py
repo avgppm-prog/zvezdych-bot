@@ -1,6 +1,8 @@
 """Задания и баллы: участник в личке бота выполняет задания (подписка на канал, бот-партнёр, ссылка, пригласить
 друга), получает баллы ✨ и меняет их в магазине на подарки - их выдаёт релеер через общую очередь раздач.
 
+- Задание с фото-доказательством: человек присылает фото, владельцы принимают или отклоняют его кнопками,
+  баллы - только после «Принять».
 - Подписку бот проверяет сам (он должен быть админом в канале). Бот-партнёр и ссылку проверить нельзя - они
   засчитываются по кнопке «Проверить», но не раньше чем через несколько секунд после открытия задания.
 - Друг засчитывается, когда пришёл по ссылке-приглашению впервые и выполнил своё первое задание (от накруток).
@@ -38,7 +40,7 @@ DEFAULTS = {"ref_reward": 50,
 REF_KINDS = {"nft": "НФТ в профиле", "gifts": "подарков в профиле", "rating": "рейтинг"}
 REF_TRIES = 6                          # столько раз (раз в 10 минут) пробуем посмотреть профиль друга
 UNIT = "✨"
-KINDS = {"channel": "📢", "bot": "🤖", "link": "🔗"}
+KINDS = {"channel": "📢", "bot": "🤖", "link": "🔗", "photo": "📸"}
 VISIT_SECONDS = 8                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
 MEMBER_OK = ("creator", "administrator", "member")
 
@@ -114,6 +116,7 @@ class Tasks:
         self.opened: dict[tuple[int, int], float] = {}   # (user, task) -> когда открыл задание
         self.username: str | None = None
         self.owner_ids = lambda: []
+        self.wait_proof: dict[int, int] = {}     # кто сейчас присылает фото: user -> task
         self.gate_ok: dict[int, float] = {}      # кто недавно прошёл обязательную подписку (не дёргаем Telegram)
         giveaways.hooks.append(self.on_delivered)
 
@@ -200,16 +203,17 @@ class Tasks:
     # ---------- задания ----------
 
     async def add_task(self, kind: str, title: str, url: str, reward: int, chat_id: int | None = None,
-                       max_done: int = 0) -> int:
+                       max_done: int = 0, descr: str | None = None) -> int:
         if kind not in KINDS:
             raise ApiError("invalid", "Неизвестный тип задания")
         if not 1 <= reward <= 1_000_000:
             raise ApiError("invalid", "Награда - от 1 до 1 000 000")
-        if not re.match(r"^(https?://|tg://)", url or ""):
+        if not (kind == "photo" and not url) and not re.match(r"^(https?://|tg://)", url or ""):
             raise ApiError("invalid", "Нужна ссылка https://... или t.me/...")
-        cur = await self.db.run("INSERT INTO tasks(kind, title, url, chat_id, reward, max_done, created_at) "
-                                "VALUES (?, ?, ?, ?, ?, ?, ?)", (kind, title[:60], url, chat_id, reward, max_done,
-                                                               int(time.time())))
+        cur = await self.db.run("INSERT INTO tasks(kind, title, url, chat_id, reward, max_done, descr, created_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (kind, title[:60], url or "", chat_id, reward,
+                                                                    max_done, (descr or "")[:1000] or None,
+                                                                    int(time.time())))
         return cur.lastrowid
 
     async def all_tasks(self) -> list[dict]:
@@ -234,6 +238,8 @@ class Tasks:
             return "✅ Уже выполнено"
         if t["max_done"] and t["done"] >= t["max_done"]:
             return "Это задание уже выполнили максимальное число раз"
+        if t["kind"] == "photo":
+            return "Для этого задания пришли фото по кнопке «📸 Отправить фото»"
         if t["kind"] == "channel":
             try:
                 m = await self.bot.get_chat_member(t["chat_id"], user.id)
@@ -249,22 +255,91 @@ class Tasks:
             if started is None or now - started < VISIT_SECONDS:
                 self.opened.setdefault((user.id, task_id), now)
                 return "Сначала открой ссылку и выполни задание, потом нажми «Проверить»"
+        if not await self._complete(user.id, t, now):
+            return "✅ Уже выполнено"
+        self.opened.pop((user.id, task_id), None)
+        return f"✅ Задание выполнено! +{pts(t['reward'])}"
+
+    async def _complete(self, uid: int, t: dict, now: float | None = None) -> bool:
+        """Засчитать задание: отметка, баллы, награда пригласившему. False - уже было засчитано."""
         ref_pending = None
         async with self.db.tx() as tx:
             cur = await tx.run("INSERT OR IGNORE INTO task_done(task_id, user_id, at) VALUES (?, ?, ?)",
-                               (task_id, user.id, int(now)))
+                               (t["id"], uid, int(now or time.time())))
             if not cur.rowcount:
-                return "✅ Уже выполнено"
-            await tx.run("UPDATE tasks SET done = done + 1 WHERE id = ?", (task_id,))
-            await self.credit(tx, user.id, t["reward"], f"task:{task_id}")
-            u = await tx.one("SELECT ref_by, ref_paid FROM users WHERE user_id = ?", (user.id,))
+                return False
+            await tx.run("UPDATE tasks SET done = done + 1 WHERE id = ?", (t["id"],))
+            await self.credit(tx, uid, t["reward"], f"task:{t['id']}")
+            u = await tx.one("SELECT ref_by, ref_paid FROM users WHERE user_id = ?", (uid,))
             if u and u["ref_by"] and not u["ref_paid"]:
-                await tx.run("UPDATE users SET ref_paid = 2 WHERE user_id = ?", (user.id,))   # ждёт проверки
-                ref_pending = user.id
-        self.opened.pop((user.id, task_id), None)
+                await tx.run("UPDATE users SET ref_paid = 2 WHERE user_id = ?", (uid,))   # ждёт проверки
+                ref_pending = uid
         if ref_pending:
             await self.settle_ref(ref_pending)
-        return f"✅ Задание выполнено! +{pts(t['reward'])}"
+        return True
+
+    # ---------- фото-доказательства ----------
+
+    async def proof_state(self, uid: int, task_id: int) -> str | None:
+        row = await self.db.one("SELECT status FROM proofs WHERE task_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+                                (task_id, uid))
+        return row["status"] if row else None
+
+    async def submit_proof(self, user, task_id: int, file_id: str) -> str:
+        """Человек прислал фото: в очередь на проверку и владельцам на кнопки."""
+        t = await self.db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        if not t or not t["active"] or t["kind"] != "photo":
+            return "Это задание больше не доступно"
+        if await self.db.one("SELECT 1 FROM task_done WHERE task_id = ? AND user_id = ?", (task_id, user.id)):
+            return "✅ Это задание уже засчитано"
+        if t["max_done"] and t["done"] >= t["max_done"]:
+            return "Это задание уже выполнили максимальное число раз"
+        if await self.proof_state(user.id, task_id) == "pending":
+            return "⏳ Твоё фото уже на проверке — дождись решения"
+        pid = (await self.db.run("INSERT INTO proofs(task_id, user_id, file_id, status, at) VALUES (?, ?, ?, "
+                                 "'pending', ?)", (task_id, user.id, file_id, int(time.time())))).lastrowid
+        await self.send_proof(pid)
+        return "📨 Фото отправлено на проверку! Баллы придут, как только его примут."
+
+    async def send_proof(self, pid: int, to: list[int] | None = None) -> None:
+        p = await self.db.one("SELECT p.*, t.title, t.reward, u.username, u.name FROM proofs p JOIN tasks t ON "
+                              "t.id = p.task_id LEFT JOIN users u ON u.user_id = p.user_id WHERE p.id = ?", (pid,))
+        if not p:
+            return
+        who = ("@" + esc(p["username"])) if p["username"] else \
+            f'<a href="tg://user?id={p["user_id"]}">{esc(p["name"] or p["user_id"])}</a>'
+        caption = (f"📸 <b>Проверка задания</b> #{pid}\n\n«{esc(p['title'])}» · +{pts(p['reward'])}\n"
+                   f"От: {who} (id <code>{p['user_id']}</code>)")
+        kb = self._kb([[{"text": "✅ Принять", "callback_data": f"pr:a:{pid}"},
+                        {"text": "❌ Отклонить", "callback_data": f"pr:r:{pid}"}]])
+        for uid in to or list(self.owner_ids()):
+            try:
+                await self.bot.send_photo(uid, p["file_id"], caption=caption, parse_mode="HTML", reply_markup=kb)
+            except Exception as e:  # noqa: BLE001 - владелец ещё не писал боту
+                log.info("proof %s to %s: %s", pid, uid, type(e).__name__)
+
+    async def review(self, pid: int, approve: bool, by: int) -> str:
+        """Решение владельца по фото. Возвращает текст для владельца."""
+        async with self.db.tx() as tx:
+            cur = await tx.run("UPDATE proofs SET status = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ? AND "
+                               "status = 'pending'", ("approved" if approve else "rejected", by, int(time.time()), pid))
+            if not cur.rowcount:
+                p = await tx.one("SELECT status FROM proofs WHERE id = ?", (pid,))
+                return {"approved": "Уже принято", "rejected": "Уже отклонено"}.get((p or {}).get("status"),
+                                                                                   "Не найдено")
+            p = await tx.one("SELECT * FROM proofs WHERE id = ?", (pid,))
+        t = await self.db.one("SELECT * FROM tasks WHERE id = ?", (p["task_id"],))
+        if approve:
+            if t and await self._complete(p["user_id"], t):
+                await self._send(p["user_id"], f"✅ Фото к заданию «{esc(t['title'])}» принято — тебе "
+                                               f"+{pts(t['reward'])}!")
+            return "✅ Принято"
+        await self._send(p["user_id"], f"❌ Фото к заданию «{esc((t or {}).get('title', ''))}» не приняли. "
+                                       "Проверь, что всё сделано по условию, и пришли новое фото в /tasks.")
+        return "❌ Отклонено"
+
+    async def pending_proofs(self) -> list[dict]:
+        return await self.db.all("SELECT id FROM proofs WHERE status = 'pending' ORDER BY id")
 
     async def settle_ref(self, friend_id: int) -> None:
         """Друг выполнил первое задание: смотрим его профиль (если есть условия) и платим пригласившему."""
@@ -450,8 +525,10 @@ class Tasks:
         if not tasks:
             return ("📋 Заданий пока нет — ты всё выполнил! Загляни позже.",
                     self._kb([[{"text": "← Назад", "callback_data": "u:h"}]]))
-        rows = [[{"text": f"{KINDS.get(t['kind'], '•')} {t['title']} · +{pts(t['reward'])}",
-                  "callback_data": f"u:t:{t['id']}"}] for t in tasks[:30]]
+        pending = {r["task_id"] for r in await self.db.all("SELECT task_id FROM proofs WHERE user_id = ? AND "
+                                                           "status = 'pending'", (user.id,))}
+        rows = [[{"text": ("⏳ " if t["id"] in pending else "") + f"{KINDS.get(t['kind'], '•')} {t['title']} · "
+                          f"+{pts(t['reward'])}", "callback_data": f"u:t:{t['id']}"}] for t in tasks[:30]]
         rows.append([{"text": "← Назад", "callback_data": "u:h"}])
         return "📋 <b>Задания</b>\n\nВыбери задание, выполни его и нажми «Проверить».", self._kb(rows)
 
@@ -460,6 +537,19 @@ class Tasks:
         if not t or not t["active"]:
             return await self.screen_tasks(user)
         self.open(user.id, task_id)
+        if t["kind"] == "photo":
+            state = await self.proof_state(user.id, task_id)
+            text = (f"📸 <b>{esc(t['title'])}</b>\n\n{esc(t['descr'] or 'Выполни задание и пришли фото-доказательство.')}"
+                    f"\n\nНаграда: <b>+{pts(t['reward'])}</b>")
+            if state == "pending":
+                text += "\n\n⏳ Твоё фото на проверке."
+            elif state == "rejected":
+                text += "\n\n❌ Прошлое фото не приняли — можно прислать новое."
+            rows = [[{"text": "🔗 Открыть", "url": t["url"]}]] if t["url"] else []
+            if state != "pending":
+                rows.append([{"text": "📸 Отправить фото", "callback_data": f"u:p:{task_id}"}])
+            rows.append([{"text": "← К заданиям", "callback_data": "u:t"}])
+            return text, self._kb(rows)
         what = {"channel": "Подпишись на канал", "bot": "Запусти бота", "link": "Перейди по ссылке"}[t["kind"]]
         text = f"{KINDS[t['kind']]} <b>{esc(t['title'])}</b>\n\n{what} и нажми «Проверить».\nНаграда: <b>+{pts(t['reward'])}</b>"
         go = {"channel": "📢 Подписаться", "bot": "🤖 Открыть бота", "link": "🔗 Открыть"}[t["kind"]]
@@ -527,6 +617,10 @@ class Tasks:
             screen = await self.screen_tasks(user)
         elif data.startswith("u:t:"):
             screen = await self.screen_task(user, int(data[4:]))
+        elif data.startswith("u:p:"):
+            self.wait_proof[user.id] = int(data[4:])
+            note, alert, screen = "📸 Пришли фото-доказательство следующим сообщением (именно фото, не файлом)", \
+                True, None
         elif data.startswith("u:c:"):
             note = await self.check(user, int(data[4:]))
             alert = True
@@ -595,8 +689,36 @@ class Tasks:
 
         @r.message(Command("tasks", "menu"), private)
         async def menu(message: Message) -> None:
+            self.wait_proof.pop(message.from_user.id, None)
             await self.touch(message.from_user)
             await self.send_home(message)
+
+        @r.message(private, lambda m: m.from_user.id in self.wait_proof and (m.photo or m.document))
+        async def proof(message: Message) -> None:
+            if not message.photo:
+                await message.answer("Пришли именно фото (не файлом) — или /tasks, чтобы вернуться.")
+                return
+            if await self.gate_missing(message.from_user.id):
+                self.wait_proof.pop(message.from_user.id, None)
+                await self.send_home(message)
+                return
+            task_id = self.wait_proof.pop(message.from_user.id)
+            await self.touch(message.from_user)
+            await message.answer(await self.submit_proof(message.from_user, task_id, message.photo[-1].file_id))
+
+        @r.callback_query(F.data.startswith("pr:"))
+        async def review(cq: CallbackQuery) -> None:
+            if not is_owner(cq.from_user.id):
+                await cq.answer("Нет доступа")
+                return
+            _, act, pid = cq.data.split(":")
+            res = await self.review(int(pid), act == "a", cq.from_user.id)
+            try:
+                await cq.message.edit_caption(caption=esc(cq.message.caption or "") + f"\n\n<b>{esc(res)}</b>",
+                                              parse_mode="HTML", reply_markup=None)
+            except Exception:  # noqa: BLE001
+                pass
+            await cq.answer(res)
 
         @r.callback_query(F.data.startswith("u:"))
         async def button(cq: CallbackQuery) -> None:

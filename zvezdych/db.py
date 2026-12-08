@@ -110,9 +110,10 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind       TEXT NOT NULL,                -- channel | bot | link
+    kind       TEXT NOT NULL,                -- channel | bot | link | photo
     title      TEXT NOT NULL,
-    url        TEXT NOT NULL,
+    url        TEXT NOT NULL,                -- для photo может быть пустой
+    descr      TEXT,                         -- что сделать (для заданий с фото-доказательством)
     chat_id    INTEGER,                      -- канал для проверки подписки
     reward     INTEGER NOT NULL,
     max_done   INTEGER NOT NULL DEFAULT 0,   -- 0 - без ограничения
@@ -155,6 +156,17 @@ CREATE TABLE IF NOT EXISTS orders (
     error   TEXT,
     at      INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS proofs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    file_id     TEXT NOT NULL,           -- фото-доказательство
+    status      TEXT NOT NULL,           -- pending | approved | rejected
+    at          INTEGER NOT NULL,
+    reviewed_by INTEGER,
+    reviewed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS proofs_status ON proofs(status, id);
 CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """
@@ -164,6 +176,7 @@ CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, sta
 MIGRATIONS = {
     "giveaways": {"items": "TEXT"},
     "giveaway_users": {"item": "TEXT"},
+    "tasks": {"descr": "TEXT"},
     "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0"},
     "raffles": {"prize_kind": "TEXT NOT NULL DEFAULT 'gift'", "items": "TEXT", "seed": "TEXT", "commit_hash": "TEXT",
                 "check_url": "TEXT", "draw_log": "TEXT"},

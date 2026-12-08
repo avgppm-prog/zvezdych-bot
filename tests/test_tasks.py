@@ -38,6 +38,9 @@ class Bot:
     async def send_message(self, uid, text, **kw):
         self.dms.append((uid, text))
 
+    async def send_photo(self, uid, photo, caption=None, reply_markup=None, **kw):
+        self.dms.append((uid, caption, photo, reply_markup))
+
 
 @pytest.fixture
 def env(monkeypatch):
@@ -472,3 +475,65 @@ def test_admin_gate_custom_link(env, admin_mod):
     assert after[0]["url"] == "https://t.me/+NewLink" and len(after) == 1
     assert any("нет стандартной ссылки" in t for t in out)
     assert env.t.gate_screen(after)[1]["inline_keyboard"][0][0]["url"] == "https://t.me/+NewLink"
+
+
+def test_photo_proof_task(env):
+    async def go():
+        await env.t.load()
+        env.t.owner_ids = lambda: [99, 98]
+        await env.t.touch(user(1))
+        await env.t.touch(user(2, "two"), ref=1)
+        tid = await env.t.add_task("photo", "Отзыв в чате", "", 40, descr="Оставь отзыв и пришли скрин")
+        hint = await env.t.check(user(2), tid)
+        screen = await env.t.screen_task(user(2), tid)
+        a = await env.t.submit_proof(user(2), tid, "AgACproof1")
+        b = await env.t.submit_proof(user(2), tid, "AgACproof2")             # пока на проверке - нельзя
+        tasks_screen = await env.t.screen_tasks(user(2))
+        r1 = await env.t.review(1, approve=False, by=99)
+        again = await env.t.screen_task(user(2), tid)
+        c = await env.t.submit_proof(user(2), tid, "AgACproof3")
+        r2 = await env.t.review(2, approve=True, by=98)
+        r3 = await env.t.review(2, approve=True, by=99)                       # второй владелец - уже решено
+        d = await env.t.submit_proof(user(2), tid, "AgACproof4")
+        return (hint, screen, a, b, tasks_screen, r1, again, c, r2, r3, d, await env.t.balance(2),
+                await env.t.balance(1), await env.t.pending_proofs())
+    hint, screen, a, b, ts, r1, again, c, r2, r3, d, bal2, bal1, pend = run(go())
+    assert "Отправить фото" in hint and "Оставь отзыв и пришли скрин" in screen[0]
+    assert screen[1]["inline_keyboard"][0][0]["callback_data"].startswith("u:p:")       # без ссылки - сразу фото
+    assert a.startswith("📨") and "на проверке" in b and ts[1]["inline_keyboard"][0][0]["text"].startswith("⏳ 📸")
+    photos = [m for m in env.bot.dms if len(m) == 4]
+    assert [(m[0], m[2]) for m in photos[:2]] == [(99, "AgACproof1"), (98, "AgACproof1")]
+    assert photos[0][3]["inline_keyboard"][0][0]["callback_data"] == "pr:a:1" and "@two" in photos[0][1]
+    assert r1 == "❌ Отклонено" and "не приняли" in again[0] and c.startswith("📨")
+    assert r2 == "✅ Принято" and r3 == "Уже принято" and "засчитано" in d
+    assert bal2 == 40 and bal1 == 50 and pend == []                       # баллы + награда пригласившему
+    assert any("принято — тебе +40" in m[1] for m in env.bot.dms if m[0] == 2)
+
+
+def test_admin_photo_task_wizard(env, admin_mod):
+    adm = admin_mod.Admin(SimpleNamespace(db=env.db), None, lambda: [1], None, env.t)
+
+    class M:
+        def __init__(self, text):
+            self.text, self.photo = text, None
+            self.from_user = SimpleNamespace(id=1)
+
+        async def answer(self, text, **kw):
+            pass
+
+    class CQ_:
+        def __init__(self, data):
+            self.data, self.from_user, self.message = data, SimpleNamespace(id=1), M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        await env.t.load()
+        await adm.on_tk_button(CQ_("tk:add:photo"), "tk:add:photo")
+        for text in ("Отзыв в чате", "Оставь отзыв и пришли скрин с ником", "-", "40"):
+            await adm.on_input(M(text))
+        return await env.t.all_tasks()
+    t = run(go())[0]
+    assert (t["kind"], t["title"], t["url"], t["reward"], t["descr"]) == \
+        ("photo", "Отзыв в чате", "", 40, "Оставь отзыв и пришли скрин с ником")

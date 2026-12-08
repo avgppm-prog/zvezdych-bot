@@ -853,6 +853,9 @@ class Admin:
         ref = int(self.t.cfg.get("ref_reward") or 0)
         extra = " + условия" if tk.needs_profile(self.t.cfg) else ""
         gate = self.t.cfg.get("gate") or []
+        pending = len(await self.t.pending_proofs())
+        if pending:
+            rows.append([b(f"📸 Фото на проверке: {pending}", "tk:proofs")])
         rows += [[b("➕ Новое задание", "tk:add")],
                  [b(f"🔒 Обязательная подписка ({len(gate)})" if gate else "🔒 Обязательная подписка: выкл", "tk:gate")],
                  [b("🛒 Магазин", "tk:shop"), b((f"👥 За друга: {ref} ✨" if ref else "👥 За друга") + extra, "tk:ref")],
@@ -901,7 +904,9 @@ class Admin:
         t = await self.d.db.one("SELECT * FROM tasks WHERE id = ?", (tid,))
         if not t:
             return await self.screen_tasks_admin()
-        text = (f"{tk.KINDS.get(t['kind'], '')} <b>{esc(t['title'])}</b>\n\nСсылка: {esc(t['url'])}\n"
+        text = (f"{tk.KINDS.get(t['kind'], '')} <b>{esc(t['title'])}</b>\n\n"
+                + (f"Условие: {esc(t['descr'])}\n" if t.get("descr") else "")
+                + f"Ссылка: {esc(t['url'] or '—')}\n"
                 f"Награда: {t['reward']} ✨\nВыполнили: {t['done']}"
                 + (f" из {t['max_done']}" if t["max_done"] else "") + f"\nСтатус: {'идёт' if t['active'] else 'на паузе'}")
         return text, kb([[b("⏸ Пауза" if t["active"] else "▶️ Включить", f"tk:tg:{tid}"),
@@ -957,10 +962,17 @@ class Admin:
         if data == "tk:add":
             return "Какое задание?", kb([[b("📢 Подписка на канал", "tk:add:channel")],
                                          [b("🤖 Запустить бота", "tk:add:bot")],
-                                         [b("🔗 Перейти по ссылке", "tk:add:link")], [b("← Назад", "tk")]])
+                                         [b("🔗 Перейти по ссылке", "tk:add:link")],
+                                         [b("📸 С фото-доказательством", "tk:add:photo")], [b("← Назад", "tk")]])
         if data.startswith("tk:add:"):
             kind = data[7:]
             self.tdrafts[uid] = {"kind": kind}
+            if kind == "photo":
+                self.wait[uid] = ("tk_title",)
+                await cq.message.answer("Задание с фото-доказательством: человек выполняет его и присылает фото, ты "
+                                        "принимаешь или отклоняешь кнопками.\n\nКак назвать задание? Например «Отзыв "
+                                        "в нашем чате» (до 60 символов). /cancel — отмена.")
+                return None
             if kind == "channel":
                 self.wait[uid] = ("tk_chan",)
                 await cq.message.answer("Пришли @username канала, ссылку t.me/... или перешли сообщение из него. "
@@ -973,6 +985,12 @@ class Admin:
             return None
         if data == "tk:ref":
             return await self.screen_ref_admin()
+        if data == "tk:proofs":
+            ids = [p["id"] for p in await self.t.pending_proofs()][:10]
+            for pid in ids:
+                await self.t.send_proof(pid, to=[uid])
+            await cq.answer(f"Прислал {len(ids)} фото на проверку" if ids else "Проверять нечего")
+            return None
         if data == "tk:gate":
             return await self.screen_gate_admin()
         if data == "tk:gate:add":
@@ -1178,11 +1196,35 @@ class Admin:
             if not raw:
                 raise ApiError("invalid", "Напиши название")
             d["title"] = raw[:60]
+            self.tdrafts[uid] = d
+            if d.get("kind") == "photo":
+                self.wait[uid] = ("tk_descr",)
+                await message.answer("Что нужно сделать и что должно быть на фото? Например: «Оставь отзыв в "
+                                     "чате и пришли скриншот, где видно твой ник» (до 1000 символов).")
+                return None
             self.wait[uid] = ("tk_reward",)
             await message.answer("Сколько ✨ за выполнение?")
             return None
+        elif kind == "tk_descr":
+            if not raw:
+                raise ApiError("invalid", "Напиши условие задания")
+            d["descr"] = raw[:1000]
+            self.wait[uid] = ("tk_purl",)
+            await message.answer("Ссылка для кнопки «🔗 Открыть» (куда идти выполнять), или «-» — без ссылки.")
+            return None
+        elif kind == "tk_purl":
+            if raw in ("-", "—"):
+                d["url"] = ""
+            elif re.match(r"^(https?://|tg://)\S+$", raw):
+                d["url"] = raw
+            else:
+                raise ApiError("invalid", "Нужна ссылка вида https://... или «-»")
+            self.wait[uid] = ("tk_reward",)
+            await message.answer("Сколько ✨ за выполнение (после того как примешь фото)?")
+            return None
         elif kind == "tk_reward":
-            await self.t.add_task(d["kind"], d["title"], d["url"], number(1), chat_id=d.get("chat_id"))
+            await self.t.add_task(d["kind"], d["title"], d.get("url", ""), number(1), chat_id=d.get("chat_id"),
+                                  descr=d.get("descr"))
             self.tdrafts.pop(uid, None)
         elif kind == "tk_price":
             if d.get("kind") == "nft":
