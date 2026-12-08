@@ -577,3 +577,40 @@ def test_proof_with_several_photos(env, monkeypatch):
     assert album[0] == 99 and album[2] == ["A", "B", "C"]
     text = [m for m in env.bot.dms if m[0] == 99 and m[1] != "album"][-1][1]
     assert "Фото: 3" in text and env.t.wait_proof == {} and env.t.proof_files == {}
+
+
+def test_stats_and_ref_leaders(env, admin_mod, monkeypatch):
+    now = 1_765_000_000
+    day = 86400
+
+    async def go():
+        await env.t.load()
+        db = env.db
+        rows = [  # user, created, ref_by, ref_paid, ref_reward, username
+            (1, now - 60 * day, None, 0, None, "alpha"), (2, now - 40 * day, None, 0, None, None),
+            (3, now - 20 * day, 1, 1, 50, None), (4, now - 5 * day, 1, 1, 100, None), (5, now - 5 * day, 1, 1, 0, None),
+            (6, now - 3600, 2, 1, 50, None), (7, now - 3600, 2, 1, 50, None), (8, now - 3600, 2, 2, None, None),
+        ]
+        for uid, created, ref, paid, reward, un in rows:
+            await db.run("INSERT INTO users(user_id, username, name, created_at, ref_by, ref_paid, ref_reward, balance, "
+                         "earned) VALUES (?, ?, ?, ?, ?, ?, ?, 10, 20)", (uid, un, f"U{uid}", created, ref, paid, reward))
+        await db.run("INSERT INTO task_done(task_id, user_id, at) VALUES (1, 3, ?), (1, 6, ?), (2, 6, ?)",
+                     (now - 20 * day, now - 3600, now - 3600))
+        await db.run("INSERT INTO raffle_members(raffle_id, user_id, joined_at) VALUES (1, 7, ?), (2, 7, ?)", (now, now))
+        st = await env.t.user_stats(now)
+        all_time = await env.t.ref_leaders()
+        week = await env.t.ref_leaders(now - 7 * day)
+        monkeypatch.setattr(admin_mod.time, "time", lambda: now)
+        adm = admin_mod.Admin(SimpleNamespace(db=db), None, lambda: [1], None, env.t)
+        return st, all_time, week, await adm.screen_stats("7")
+    st, all_time, week, screen = run(go())
+    assert (st["total"], st["day"], st["week"], st["month"]) == (8, 3, 5, 6)
+    assert (st["invited"], st["counted"], st["active"], st["active_week"], st["raffles"]) == (6, 4, 2, 1, 1)
+    assert st["balance"] == 80 and st["earned"] == 160
+    # за всё время: у 1 и у 2 засчитано по 2; у 1 больше пришедших (3) - он выше
+    assert [(r["user_id"], r["counted"], r["invited"], r["earned"]) for r in all_time] == [(1, 2, 3, 150), (2, 2, 3, 100)]
+    # за неделю у 1 - только друзья 4 и 5 (засчитан 1), у 2 - 6, 7, 8 (засчитано 2)
+    assert [(r["user_id"], r["counted"]) for r in week] == [(2, 2), (1, 1)]
+    text, kb = screen
+    assert "Всего в боте: <b>8</b>" in text and "за 7 дней" in text and "🥇 U2" in text and "🥈 @alpha" in text
+    assert kb["inline_keyboard"][0][1]["text"] == "✅ 7 дней"

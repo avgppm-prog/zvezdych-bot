@@ -546,6 +546,35 @@ class Tasks:
         o = await self.db.one("SELECT COUNT(*) n FROM orders WHERE status IN ('sent', 'unclear')")
         return {"users": u["n"], "balance": u["bal"], "earned": u["earned"], "orders": o["n"]}
 
+    async def user_stats(self, now: float | None = None) -> dict:
+        """Сколько людей в боте: всего, новые за сутки/неделю/месяц, активные, пришедшие по приглашению."""
+        now = int(time.time() if now is None else now)
+        day, week, month = now - 86400, now - 7 * 86400, now - 30 * 86400
+        u = await self.db.one(
+            "SELECT COUNT(*) total, SUM(created_at >= ?) d, SUM(created_at >= ?) w, SUM(created_at >= ?) m, "
+            "SUM(ref_by IS NOT NULL) invited, SUM(ref_paid = 1 AND ref_reward > 0) counted, "
+            "COALESCE(SUM(balance), 0) balance, COALESCE(SUM(earned), 0) earned FROM users", (day, week, month))
+        active = await self.db.one("SELECT COUNT(DISTINCT user_id) n FROM task_done")
+        active_w = await self.db.one("SELECT COUNT(DISTINCT user_id) n FROM task_done WHERE at >= ?", (week,))
+        raffles = await self.db.one("SELECT COUNT(DISTINCT user_id) n FROM raffle_members")
+        orders = await self.db.one("SELECT COUNT(*) n, COALESCE(SUM(price), 0) spent FROM orders "
+                                   "WHERE status IN ('sent', 'unclear')")
+        return {"total": u["total"] or 0, "day": u["d"] or 0, "week": u["w"] or 0, "month": u["m"] or 0,
+                "invited": u["invited"] or 0, "counted": u["counted"] or 0, "balance": u["balance"],
+                "earned": u["earned"], "active": active["n"] or 0, "active_week": active_w["n"] or 0,
+                "raffles": raffles["n"] or 0, "orders": orders["n"] or 0, "spent": orders["spent"]}
+
+    async def ref_leaders(self, since: int | None = None, limit: int = 10) -> list[dict]:
+        """Лидеры по приглашениям: засчитанные друзья (и все пришедшие), заработано на приглашениях.
+        since - считать только друзей, пришедших после этого времени."""
+        cond, args = ("AND f.created_at >= ?", (since,)) if since else ("", ())
+        return await self.db.all(
+            f"SELECT f.ref_by user_id, u.username, u.name, COUNT(*) invited, "
+            f"SUM(f.ref_paid = 1 AND f.ref_reward > 0) counted, "
+            f"COALESCE(SUM(CASE WHEN f.ref_paid = 1 THEN f.ref_reward END), 0) earned "
+            f"FROM users f LEFT JOIN users u ON u.user_id = f.ref_by WHERE f.ref_by IS NOT NULL {cond} "
+            f"GROUP BY f.ref_by ORDER BY counted DESC, invited DESC, earned DESC LIMIT ?", (*args, limit))
+
     # ---------- меню участника ----------
 
     def _kb(self, rows):

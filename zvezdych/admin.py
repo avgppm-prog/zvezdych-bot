@@ -165,6 +165,7 @@ class Admin:
         rows = [
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
             [b("🎲 Розыгрыши", "rf"), b("📋 Задания и баллы", "tk")],
+            [b("📈 Пользователи и рефералы", "st")],
             [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
@@ -1237,6 +1238,36 @@ class Admin:
         self.wait.pop(uid, None)
         return await self.screen_tasks_admin()
 
+    # ---------- статистика ----------
+
+    async def screen_stats(self, period: str = "all"):
+        st = await self.t.user_stats()
+        days = {"1": 1, "7": 7, "30": 30}.get(period)
+        since = int(time.time()) - days * 86400 if days else None
+        leaders = await self.t.ref_leaders(since)
+        lines = ["📈 <b>Пользователи</b>", "",
+                 f"Всего в боте: <b>{st['total']}</b>",
+                 f"Новых: за сутки <b>{st['day']}</b> · за 7 дней <b>{st['week']}</b> · за 30 дней <b>{st['month']}</b>",
+                 f"Выполняли задания: {st['active']} (за 7 дней — {st['active_week']})",
+                 f"Участвовали в розыгрышах: {st['raffles']}",
+                 f"Пришли по приглашению: {st['invited']}, засчитано: {st['counted']}",
+                 f"Баллы: на балансах {st['balance']} ✨ · заработано всего {st['earned']} ✨",
+                 f"Обменов в магазине: {st['orders']} (на {st['spent']} ✨)", "",
+                 "🏆 <b>Лидеры по приглашениям</b> — " + {"1": "за сутки", "7": "за 7 дней", "30": "за 30 дней"}
+                 .get(period, "за всё время"),
+                 "<i>засчитано / пришло по ссылке · заработано</i>"]
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        for i, r in enumerate(leaders, 1):
+            name = "@" + esc(r["username"]) if r.get("username") else esc(r.get("name") or r["user_id"])
+            lines.append(f"{medals.get(i, f'{i}.')} {name} (id <code>{r['user_id']}</code>) — "
+                         f"<b>{r['counted'] or 0}</b> / {r['invited']} · {r['earned']} ✨")
+        if not leaders:
+            lines.append("пока никого")
+        tabs = [(p, t) for p, t in (("1", "Сутки"), ("7", "7 дней"), ("30", "30 дней"), ("all", "Всё время"))]
+        rows = [[b(("✅ " if p == period else "") + t, f"st:{p}") for p, t in tabs],
+                [b("🔄 Обновить", f"st:{period}"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
     # ---------- кнопки ----------
 
     async def show(self, cq: CallbackQuery, screen) -> None:
@@ -1256,6 +1287,10 @@ class Admin:
         data = cq.data or ""
         uid = cq.from_user.id
         note = None
+        if data == "st" or data.startswith("st:"):
+            await self.show(cq, await self.screen_stats(data[3:] or "all"))
+            await cq.answer()
+            return
         if data.split(":")[0] in ("ga", "rf", "tk"):
             handler = {"ga": self.on_ga_button, "rf": self.on_rf_button, "tk": self.on_tk_button}[data.split(":")[0]]
             screen = await handler(cq, data)
