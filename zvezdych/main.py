@@ -13,6 +13,7 @@ from .db import Database
 from .drops import ChatDrops
 from .gifter import gifter
 from .giveaways import Giveaways
+from .raffles import Raffles
 
 log = logging.getLogger("zvezdych")
 
@@ -116,6 +117,7 @@ async def main() -> None:
     drops = ChatDrops(db, bot, Notifier(bot), owner_ids=lambda: config.OWNER_IDS)
     await drops.load()
     giveaways = Giveaways(db, Notifier(bot))
+    raffles = Raffles(db, bot, giveaways, Notifier(bot))
     if config.CHAT and not drops._chat_id():
         try:
             chat = await bot.get_chat(int(config.CHAT) if config.CHAT.lstrip("-").isdigit() else config.CHAT)
@@ -125,11 +127,13 @@ async def main() -> None:
 
     dp = Dispatcher()
     dp.include_router(drops.router())                    # /droppost, /dropbutton
-    dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS).router())
+    dp.include_router(raffles.router())                  # кнопка «Участвовать» - для всех
+    dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS, raffles).router())
     dp.include_router(group_router(drops, bot))
 
     sender = asyncio.create_task(drops.run())
     await giveaways.load()                              # незаконченные раздачи продолжаются
+    raffle_task = asyncio.create_task(raffles.run())    # итоги по времени, счётчик участников
     await setup_commands(bot)
     me = await bot.me()
     log.info("Звёздыч запущен: @%s, чат %s", me.username, drops._chat_id() or "не привязан")
@@ -137,6 +141,7 @@ async def main() -> None:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
         sender.cancel()
+        raffle_task.cancel()
         await gifter.close()
         await db.close()
         await bot.session.close()

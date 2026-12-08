@@ -556,3 +556,66 @@ def test_admin_giveaway_flow(env, admin_mod, monkeypatch):
     assert owner == 1 and d["count"] == 5 and d["mode"] == "random" and d["gift"]["emoji"] == "🧸"
     assert d["photo_only"] is True
     assert d["delay"] == (30, 60) and d["chat_id"] == -1009 and 1 not in adm.drafts
+
+
+def test_admin_raffle_wizard(env, admin_mod, monkeypatch):
+    from zvezdych import raffles as rf
+    published = []
+
+    class R:
+        label = staticmethod(rf.Raffles.label)
+        ends_at = staticmethod(rf.Raffles.ends_at)
+
+        async def publish(self, d, owner_id):
+            published.append((d, owner_id))
+            return {"id": 3}
+
+        async def recent(self, n=6):
+            return []
+
+    class Gf:
+        async def status(self, fresh=False):
+            return {"state": "ready", "stars": 1000}
+
+    monkeypatch.setattr(admin_mod, "gifter", Gf())
+    adm = admin_mod.Admin(env.drops, None, lambda: [1], R())
+    out = []
+
+    class M:
+        def __init__(self, text, entities=None):
+            self.text, self.entities, self.photo, self.caption = text, entities or [], None, None
+            self.from_user = SimpleNamespace(id=1, first_name="A", username="a")
+            self.chat = SimpleNamespace(id=1)
+
+        async def answer(self, text, **kw):
+            out.append(text)
+
+    class CQ:
+        def __init__(self, data):
+            self.data, self.from_user = data, SimpleNamespace(id=1, first_name="A", username="a")
+            self.message = M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        await env.drops.bind_chat(-100777, "Звёздыч чат", None)
+        await adm.on_rf_button(CQ("rf:new"), "rf:new")
+        adm.wait[1] = ("rf_text",)
+        await adm.on_input(M("Розыгрыш 3 мишек!", [ent("bold", 0, 8)]))
+        adm.wait[1] = ("rf_n",)
+        await adm.on_input(M("3"))
+        adm.wait[1] = ("rf_end",)
+        await adm.on_input(M("через 2ч"))
+        adm.wait[1] = ("rf_n",)
+        await adm.on_input(M("9999"))                 # ошибка
+        screen = await adm.on_rf_button(CQ("rf:end"), "rf:end")
+        await adm.on_rf_button(CQ("rf:go"), "rf:go")
+        return screen
+    screen = run(go())
+    d, owner = published[0]
+    assert owner == 1 and d["text"].startswith("<b>Розыгрыш</b>") and d["winners"] == 3
+    assert d["chat"]["id"] == -100777 and d["gift"]["emoji"] == "🧸" and d["ends_at"] is None
+    assert d["end_i"] == (rf.DEFAULT_END + 1) % len(rf.ENDS)
+    assert any("Победителей: <b>3</b>" in t and "всего <b>45★</b>" in t for t in out)
+    assert any("от 1 до 500" in t for t in out) and "через 3 д" in screen[0]

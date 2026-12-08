@@ -46,6 +46,10 @@ def parse_link(text: str) -> dict | None:
             "link": f"https://t.me/{name}/{post_id}"}
 
 
+def g_text(g: dict) -> str:
+    return "🏆 Приз за победу в розыгрыше Звёздыча!" if str(g.get("post_key", "")).startswith("raffle/") else GIFT_TEXT
+
+
 def duration(n: int, delay: tuple[int, int]) -> str:
     """Сколько примерно займёт раздача."""
     secs = int(max(0, n - 1) * (delay[0] + delay[1]) / 2 + n * 3)
@@ -63,6 +67,8 @@ class Giveaways:
         self.sleep = sleep                       # в тестах - без ожидания
         self.tasks: dict[int, asyncio.Task] = {}
         self.stop_flags: dict[int, asyncio.Event] = {}
+        self.run_lock = asyncio.Lock()           # раздачи идут по очереди, одна за другой
+        self.hooks = []                          # async f(giveaway_id) - после окончания (итоги розыгрыша)
 
     async def load(self) -> None:
         """После перезапуска: «отправляется» - неизвестно, ушёл ли подарок (не повторяем); идущие - продолжаем."""
@@ -99,8 +105,6 @@ class Giveaways:
         if d["mode"] == "random":
             users = list(users)
             rng.shuffle(users)
-        if any(self.running()):
-            raise ApiError("busy", "Уже идёт другая раздача - дождитесь её или остановите")
         g = d["gift"]
         label = f"{g['emoji']} {g['price']}★"
         async with self.db.tx() as tx:
@@ -170,13 +174,19 @@ class Giveaways:
 
     async def _run(self, gid: int) -> None:
         try:
-            await self._loop(gid)
+            async with self.run_lock:            # если идёт другая раздача - ждём её
+                await self._loop(gid)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             log.exception("giveaway #%s", gid)
             await self._finish(gid, "failed", f"Сбой: {type(e).__name__}")
         await self._report(gid)
+        for hook in self.hooks:
+            try:
+                await hook(gid)
+            except Exception:  # noqa: BLE001
+                log.exception("giveaway hook #%s", gid)
 
     async def _loop(self, gid: int) -> None:
         g = await self.db.one("SELECT * FROM giveaways WHERE id = ?", (gid,))
@@ -195,8 +205,8 @@ class Giveaways:
                 return await self._finish(gid, "done", "Участники в комментариях закончились")
             await self._set_user(gid, u["user_id"], "sending")
             try:
-                await gifter.buy_gift(int(g["gift_id"]), u["user_id"], u["username"], text=GIFT_TEXT,
-                                      chat=g["chat_id"], msg_id=u["msg_id"])
+                await gifter.buy_gift(int(g["gift_id"]), u["user_id"], u["username"], text=g_text(g),
+                                      chat=g["chat_id"], msg_id=u["msg_id"], name=u["name"])
             except SendError as e:
                 if e.unclear:
                     await self._set_user(gid, u["user_id"], "unclear", e.text)
@@ -244,7 +254,8 @@ class Giveaways:
             pass
 
     async def recent(self, n: int = 5) -> list[dict]:
-        rows = await self.db.all("SELECT * FROM giveaways ORDER BY id DESC LIMIT ?", (n,))
+        rows = await self.db.all("SELECT * FROM giveaways WHERE post_key NOT LIKE 'raffle/%' ORDER BY id DESC LIMIT ?",
+                                 (n,))
         for r in rows:
             r["progress"] = await self.progress(r["id"])
         return rows

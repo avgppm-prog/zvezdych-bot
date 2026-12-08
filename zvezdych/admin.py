@@ -14,6 +14,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import drops as dr
 from . import giveaways as gw
+from . import raffles as rf
 from .errors import ApiError
 from .gifter import gifter
 
@@ -105,9 +106,11 @@ def who(row: dict) -> str:
 
 
 class Admin:
-    def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids):
+    def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids, raffles: "rf.Raffles" = None):
         self.d = drops
         self.g = giveaways
+        self.r = raffles
+        self.rdrafts: dict[int, dict] = {}      # черновик розыгрыша владельца до «Опубликовать»
         self.owner_ids = owner_ids
         # user_id -> чего ждём: ("num", key) / ("chance", gift_id) / ("photo",) / ("ga_link",) / ("ga_count",)
         self.wait: dict[int, tuple] = {}
@@ -154,6 +157,7 @@ class Admin:
             lines.append(f"ничего — {max(0.0, 100 - total):g}%")
         rows = [
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
+            [b("🎲 Розыгрыши", "rf")],
             [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
@@ -427,6 +431,267 @@ class Admin:
             return await self.screen_giveaways()
         return await self.screen_draft(uid)
 
+    # ---------- розыгрыши ----------
+
+    async def screen_raffles(self):
+        lines = ["🎲 <b>Розыгрыши</b>", "",
+                 "Пост с кнопкой «Участвовать» в канале или чате. В назначенное время бот случайно выберет "
+                 "победителей, релеер подарит им подарки, а итоги появятся ответом на пост.", ""]
+        icons = {"active": "🟢", "delivering": "📤", "done": "✅", "cancelled": "❌"}
+        rows = []
+        items = await self.r.recent()
+        for r in items:
+            link = rf.post_link(r["chat_id"], r["chat_username"], r["message_id"])
+            line = (f"{icons.get(r['status'], '')} #{r['id']} · 👥 {r['members_n']} · 🏆 {r['winners']} × "
+                    f"{esc(r['label'])}")
+            if r["status"] == "active":
+                line += f" · итоги {esc(rf.when_text(r['ends_at']))}"
+                rows.append([b(f"🏁 Итоги сейчас #{r['id']}", f"rf:draw:{r['id']}"),
+                             b(f"✖️ Отменить #{r['id']}", f"rf:cancel:{r['id']}")])
+            elif r["status"] == "delivering":
+                line += " · выдаются подарки"
+                rows.append([b(f"🔁 Довыдать #{r['id']}", f"rf:redo:{r['id']}")])
+            if link:
+                line += f' · <a href="{esc(link)}">пост</a>'
+            lines.append(line)
+        if not items:
+            lines.append("Розыгрышей ещё не было.")
+        rows += [[b("➕ Новый розыгрыш", "rf:new")], [b("🔄 Обновить", "rf"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_rdraft(self, uid: int):
+        d = self.rdrafts.get(uid)
+        if not d:
+            return await self.screen_raffles()
+        acc = await gifter.status()
+        stars = acc.get("stars")
+        cost = d["winners"] * d["gift"]["price"] if d["gift"] else 0
+        text = dr.plain_text(d["text"])
+        subs = ", ".join(("@" + c["username"]) if c.get("username") else esc(c.get("title")) for c in d["required"])
+        lines = ["🎲 <b>Новый розыгрыш</b>", "",
+                 f"<blockquote>{esc(text[:400] + ('…' if len(text) > 400 else ''))}</blockquote>",
+                 f"Фото: {'есть' if d.get('photo') else 'нет'}",
+                 "Где: " + (f"<b>{esc(d['chat']['title'] or d['chat']['id'])}</b>" if d["chat"]
+                            else "⚠️ не выбрано"),
+                 f"Победителей: <b>{d['winners']}</b>",
+                 f"Приз каждому: {esc(self.r.label(d))} · всего <b>{cost}★</b>"
+                 + (f" (на релеере {stars}★)" if stars is not None else ""),
+                 "Итоги: <b>" + esc(rf.when_text(self.r.ends_at(d))) + "</b>"
+                 + ("" if d.get("ends_at") else f" ({rf.end_preset_text(rf.ENDS[d['end_i']])})"),
+                 "Подписка: " + (subs or "не нужна"),
+                 f"Кнопка: {esc(d['button'])}"]
+        if stars is not None and cost > stars:
+            lines.append("⚠️ На релеере пока не хватает звёзд на все призы — пополни до итогов.")
+        if acc.get("state") != "ready":
+            lines.append("⚠️ Релеер не подключён — подарки выдавать будет некому.")
+        rows = [[b("📍 Где публиковать", "rf:where"), b(f"🏆 Победителей: {d['winners']}", "rf:n")],
+                [b("🎁 Приз", "rf:gifts:0"),
+                 b("⏰ " + (rf.end_preset_text(rf.ENDS[d["end_i"]]) if not d.get("ends_at") else "своё время"),
+                   "rf:end")],
+                [b("🕒 Точное время", "rf:endset"), b(f"📢 Подписка ({len(d['required'])})", "rf:subs")],
+                [b("🔘 Текст кнопки", "rf:btn"), b("👁 Предпросмотр", "rf:prev")],
+                [b("✅ Опубликовать", "rf:go"), b("✖️ Отмена", "rf:x")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_rsubs(self, uid: int):
+        d = self.rdrafts.get(uid)
+        if not d:
+            return await self.screen_raffles()
+        lines = ["📢 <b>Обязательная подписка</b>", "",
+                 "Участвовать смогут только подписчики этих каналов (проверяется при нажатии и ещё раз при итогах). "
+                 "Бот должен быть админом в каждом канале — иначе он не видит подписчиков.", ""]
+        lines += [f"• {esc(c.get('title'))}" + (f" (@{esc(c['username'])})" if c.get("username") else "")
+                  for c in d["required"]] or ["пока никаких"]
+        rows = [[b(f"🗑 {c.get('title') or c.get('username')}", f"rf:subdel:{i}")] for i, c in enumerate(d["required"])]
+        if d["chat"] and d["chat"].get("type") == "channel" and all(c["id"] != d["chat"]["id"] for c in d["required"]):
+            rows.append([b("➕ Канал публикации", "rf:subself")])
+        if len(d["required"]) < 10:
+            rows.append([b("➕ Добавить канал", "rf:subadd")])
+        rows.append([b("← Назад", "rf:d")])
+        return "\n".join(lines), kb(rows)
+
+    async def resolve_chat(self, message: Message, need_admin: bool) -> dict:
+        """Канал/чат из пересланного сообщения, @username, ссылки t.me/... или id -> {id, title, username, type, url}."""
+        bot = self.r.bot
+        src = getattr(message, "forward_from_chat", None) or getattr(getattr(message, "forward_origin", None),
+                                                                      "chat", None)
+        ref = src.id if src else None
+        if ref is None:
+            t = (message.text or "").strip()
+            m = re.search(r"(?:t\.me/|@)([A-Za-z][A-Za-z0-9_]{3,31})", t)
+            if m:
+                ref = "@" + m.group(1)
+            elif re.fullmatch(r"-?\d{5,20}", t):
+                ref = int(t)
+            else:
+                raise ApiError("invalid", "Пришли @username, ссылку t.me/... или перешли сообщение из канала")
+        try:
+            chat = await bot.get_chat(ref)
+        except Exception:  # noqa: BLE001
+            raise ApiError("invalid", "Бот не видит этот канал/чат — добавь его туда админом")
+        me = await bot.me()
+        try:
+            member = await bot.get_chat_member(chat.id, me.id)
+            status = getattr(member.status, "value", member.status)
+        except Exception:  # noqa: BLE001
+            status = "left"
+        ctype = getattr(chat.type, "value", chat.type)
+        if need_admin and status not in ("administrator", "creator"):
+            raise ApiError("not_admin", f"Сделай бота админом в «{chat.title}» — иначе он не проверит подписку")
+        if ctype == "channel" and (status not in ("administrator", "creator")
+                                   or (status == "administrator" and not getattr(member, "can_post_messages", True))):
+            if not need_admin:
+                raise ApiError("not_admin", f"Сделай бота админом в «{chat.title}» с правом публиковать сообщения")
+        if not need_admin and status in ("left", "kicked"):
+            raise ApiError("not_member", f"Добавь бота в «{chat.title}»")
+        return {"id": chat.id, "title": chat.title or chat.username or str(chat.id), "username": chat.username,
+                "type": ctype, "url": getattr(chat, "invite_link", None) if not chat.username else None}
+
+    async def on_rf_button(self, cq: CallbackQuery, data: str):
+        uid = cq.from_user.id
+        d = self.rdrafts.get(uid)
+        if data == "rf":
+            return await self.screen_raffles()
+        if data == "rf:new":
+            self.wait[uid] = ("rf_text",)
+            await cq.message.answer("Пришли текст поста розыгрыша — можно фото с подписью, жирный, ссылки и "
+                                    "премиум-эмодзи. Число победителей, приз и время итогов бот допишет сам. "
+                                    "/cancel — отмена.")
+            return None
+        for act in ("draw", "cancel"):
+            if data.startswith(f"rf:{act}:"):
+                rid = int(data.split(":")[2])
+                q = "Подвести итоги прямо сейчас?" if act == "draw" else "Отменить розыгрыш? Пост останется с "                                                                          "пометкой «отменён», призы не выдаются."
+                return (f"#{rid}: {q}", kb([[b("Да", f"rf:{act}!:{rid}"), b("Нет", "rf")]]))
+        if data.startswith("rf:draw!:"):
+            await self.r.draw(int(data[9:]))
+            await cq.answer("🏁 Победители выбраны, подарки отправляются. Итоги появятся под постом.", show_alert=True)
+            return await self.screen_raffles()
+        if data.startswith("rf:cancel!:"):
+            await self.r.cancel(int(data[11:]))
+            return await self.screen_raffles()
+        if data.startswith("rf:redo:"):
+            await self.r.redeliver(int(data[8:]))
+            await cq.answer("🔁 Довыдача запущена", show_alert=True)
+            return await self.screen_raffles()
+        if d is None:
+            await cq.answer("Черновик розыгрыша устарел — начни заново", show_alert=True)
+            return await self.screen_raffles()
+        if data == "rf:d":
+            return await self.screen_rdraft(uid)
+        if data == "rf:where":
+            self.wait[uid] = ("rf_chat",)
+            markup = None
+            if self.d._chat_id():
+                markup = kb([[b(f"📍 {self.d.chat.get('title') or 'Привязанный чат'}", "rf:where:bound")]])
+            await cq.message.answer("Где публикуем? Пришли @username канала или чата, ссылку t.me/... или перешли "
+                                    "сюда сообщение из канала. Бот должен быть там админом (в канале — с правом "
+                                    "публикации). /cancel — отмена.", reply_markup=markup)
+            return None
+        if data == "rf:where:bound":
+            c = self.d.chat
+            d["chat"] = {"id": c["id"], "title": c.get("title"), "username": c.get("username"), "type": "supergroup"}
+            self.wait.pop(uid, None)
+            await cq.message.answer("📍 Публикуем в привязанном чате.")
+            text, markup = await self.screen_rdraft(uid)
+            await cq.message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+            return None
+        if data in ("rf:n", "rf:endset", "rf:btn", "rf:subadd"):
+            kind, prompt = {
+                "rf:n": ("rf_n", f"Сколько победителей? (1–{rf.MAX_WINNERS})"),
+                "rf:endset": ("rf_end", "Когда подвести итоги (МСК)? Например: 18:00, 12.12 18:00, 2ч, 1д"),
+                "rf:btn": ("rf_btn", "Текст кнопки участия (до 40 символов), например «🎉 Участвовать»"),
+                "rf:subadd": ("rf_sub", "Пришли @username канала, ссылку t.me/... или перешли сообщение из него. "
+                                        "Бот должен быть там админом."),
+            }[data]
+            self.wait[uid] = (kind,)
+            await cq.message.answer(prompt + " /cancel — отмена.")
+            return None
+        if data == "rf:end":
+            d["ends_at"] = None
+            d["end_i"] = (d["end_i"] + 1) % len(rf.ENDS)
+        elif data.startswith("rf:gifts:"):
+            return await self.screen_catalog(int(data[9:]), pick="rf:gift", nav_to="rf:gifts", back="rf:d",
+                                             exclude=set())
+        elif data.startswith("rf:gift:"):
+            g = next((x for x in await self.d.catalog() if x["id"] == data[8:]), None)
+            if g:
+                d["gift"] = g
+        elif data == "rf:subs":
+            return await self.screen_rsubs(uid)
+        elif data.startswith("rf:subdel:"):
+            i = int(data[10:])
+            if 0 <= i < len(d["required"]):
+                d["required"].pop(i)
+            return await self.screen_rsubs(uid)
+        elif data == "rf:subself":
+            c = d["chat"]
+            d["required"].append({"id": c["id"], "title": c.get("title"), "username": c.get("username"),
+                                  "url": c.get("url")})
+            return await self.screen_rsubs(uid)
+        elif data == "rf:prev":
+            try:
+                await self.r.preview(cq.message.chat.id, d)
+            except Exception as e:  # noqa: BLE001
+                await cq.message.answer(f"Не получилось показать: {esc(e)}")
+            return None
+        elif data == "rf:x":
+            self.rdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            return await self.screen_raffles()
+        elif data == "rf:go":
+            r = await self.r.publish(d, uid)
+            self.rdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            await cq.answer(f"🎲 Розыгрыш #{r['id']} опубликован!", show_alert=True)
+            return await self.screen_raffles()
+        return await self.screen_rdraft(uid)
+
+    async def on_rf_input(self, message: Message, kind: str):
+        """Ввод для розыгрыша. Возвращает экран для ответа."""
+        uid = message.from_user.id
+        raw = (message.text or "").strip()
+        if kind == "rf_text":
+            text = message.text if message.text is not None else (message.caption or "")
+            ents = (message.entities if message.text is not None else message.caption_entities) or []
+            tpl = dr.entities_to_template(text, ents).strip()
+            if not dr.plain_text(tpl).strip():
+                raise ApiError("invalid", "Нужен текст поста (можно фото с подписью)")
+            if len(dr.plain_text(tpl)) > (900 if message.photo else 3500):
+                raise ApiError("invalid", "Слишком длинный текст" + (" для подписи к фото (до 900 символов)"
+                                                                     if message.photo else ""))
+            chat = None
+            if self.d._chat_id():
+                c = self.d.chat
+                chat = {"id": c["id"], "title": c.get("title"), "username": c.get("username"), "type": "supergroup"}
+            self.rdrafts[uid] = {"text": tpl, "photo": message.photo[-1].file_id if message.photo else None,
+                                 "chat": chat, "winners": 1, "gift": await self.default_gift(),
+                                 "end_i": rf.DEFAULT_END, "ends_at": None, "required": [], "button": "🎉 Участвовать"}
+        else:
+            d = self.rdrafts.get(uid)
+            if d is None:
+                return await self.screen_raffles()
+            if kind == "rf_n":
+                if not raw.isdigit() or not 1 <= int(raw) <= rf.MAX_WINNERS:
+                    raise ApiError("invalid", f"Нужно число от 1 до {rf.MAX_WINNERS}")
+                d["winners"] = int(raw)
+            elif kind == "rf_end":
+                d["ends_at"] = rf.parse_when(raw)
+            elif kind == "rf_btn":
+                if not raw or len(raw) > 40:
+                    raise ApiError("invalid", "От 1 до 40 символов")
+                d["button"] = raw
+            elif kind == "rf_chat":
+                d["chat"] = await self.resolve_chat(message, need_admin=False)
+            elif kind == "rf_sub":
+                c = await self.resolve_chat(message, need_admin=True)
+                if all(x["id"] != c["id"] for x in d["required"]):
+                    d["required"].append({k: c.get(k) for k in ("id", "title", "username", "url")})
+                self.wait.pop(uid, None)
+                return await self.screen_rsubs(uid)
+        self.wait.pop(uid, None)
+        return await self.screen_rdraft(uid)
+
     # ---------- кнопки ----------
 
     async def show(self, cq: CallbackQuery, screen) -> None:
@@ -446,8 +711,8 @@ class Admin:
         data = cq.data or ""
         uid = cq.from_user.id
         note = None
-        if data == "ga" or data.startswith("ga:"):
-            screen = await self.on_ga_button(cq, data)
+        if data == "ga" or data.startswith("ga:") or data == "rf" or data.startswith("rf:"):
+            screen = await (self.on_ga_button(cq, data) if data.startswith("ga") else self.on_rf_button(cq, data))
             if screen is None:
                 await cq.answer()
                 return
@@ -565,6 +830,10 @@ class Admin:
         if not what:
             return
         try:
+            if what[0].startswith("rf_"):
+                text, markup = await self.on_rf_input(message, what[0])
+                await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+                return
             if what[0] == "ga_link":
                 await self.on_link(message)
                 return
@@ -645,6 +914,7 @@ class Admin:
         async def cancel(message: Message) -> None:
             self.wait.pop(message.from_user.id, None)
             self.drafts.pop(message.from_user.id, None)
+            self.rdrafts.pop(message.from_user.id, None)
             text, markup = await self.screen_main()
             await message.answer("Отменил.")
             await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)

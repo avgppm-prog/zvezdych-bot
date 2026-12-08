@@ -58,6 +58,35 @@ CREATE TABLE IF NOT EXISTS giveaway_users (
     sent_at     INTEGER,
     PRIMARY KEY (giveaway_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS raffles (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    INTEGER NOT NULL,
+    owner_id      INTEGER,
+    chat_id       INTEGER NOT NULL,     -- где опубликован пост
+    chat_title    TEXT,
+    chat_username TEXT,
+    message_id    INTEGER,
+    post_html     TEXT NOT NULL,        -- текст поста (HTML, как ушёл в Telegram)
+    photo         TEXT,                 -- file_id фото или NULL
+    button        TEXT NOT NULL,
+    winners       INTEGER NOT NULL,
+    gift_id       TEXT NOT NULL,
+    label         TEXT,
+    price         INTEGER NOT NULL,
+    ends_at       INTEGER,              -- NULL - итоги вручную
+    required      TEXT,                 -- JSON: каналы, на которые надо быть подписанным
+    status        TEXT NOT NULL,        -- active | delivering | done | cancelled
+    members_n     INTEGER NOT NULL DEFAULT 0,
+    finished_at   INTEGER
+);
+CREATE TABLE IF NOT EXISTS raffle_members (
+    raffle_id INTEGER NOT NULL,
+    user_id   INTEGER NOT NULL,
+    username  TEXT,
+    name      TEXT,
+    joined_at INTEGER NOT NULL,
+    PRIMARY KEY (raffle_id, user_id)
+);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """
 

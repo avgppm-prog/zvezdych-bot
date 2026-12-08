@@ -44,7 +44,8 @@ class FakeGifter:
         self.sent = []
         self.fail = {}          # user_id -> [ошибки по очереди]
 
-    async def buy_gift(self, gift_id, user_id, username, text="", hide_name=False, chat=None, msg_id=None):
+    async def buy_gift(self, gift_id, user_id, username, text="", hide_name=False, chat=None, msg_id=None,
+                       name=None):
         errs = self.fail.get(user_id)
         if errs:
             raise errs.pop(0)

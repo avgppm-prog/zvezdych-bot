@@ -208,8 +208,28 @@ class Gifter:
             log.info("peer from chat: %s", type(e).__name__)
         return None
 
+    async def _peer_search(self, client, chat, user_id: int, name: str | None, username: str | None):
+        """Получатель через поиск по участникам чата/канала (релеер там состоит или админ) - для победителей
+        розыгрыша, которые нажимали кнопку и не писали сообщений."""
+        from telethon.tl.types import InputPeerUser
+
+        queries = [q for q in ((name or "").split(" ")[0], username or "") if q] or [""]
+        for q in queries:
+            try:
+                for u in await client.get_participants(chat, search=q, limit=200):
+                    if u.id == user_id:
+                        peer = await client.get_input_entity(u)
+                        if isinstance(peer, InputPeerUser):
+                            return peer
+            except Exception as e:  # noqa: BLE001
+                if type(e).__name__.startswith("Flood") and isinstance(getattr(e, "seconds", None), int):
+                    raise SendError("wait", "Telegram просит подождать", wait=e.seconds) from e
+                log.info("peer search: %s", type(e).__name__)
+                return None
+        return None
+
     async def buy_gift(self, gift_id: int, user_id: int, username: str | None, text: str = "",
-                       hide_name: bool = False, chat=None, msg_id: int | None = None) -> None:
+                       hide_name: bool = False, chat=None, msg_id: int | None = None, name: str | None = None) -> None:
         """Покупает обычный подарок Telegram за звёзды релеера и дарит человеку. Не вышло - SendError."""
         from telethon.tl.functions.payments import GetPaymentFormRequest, SendStarsFormRequest
         from telethon.tl.types import InputInvoiceStarGift, TextWithEntities
@@ -221,6 +241,8 @@ class Gifter:
             peer = await self._peer(client, user_id, username)
             if peer is None and chat is not None and msg_id:
                 peer = await self._peer_from_chat(client, chat, msg_id, user_id)
+            if peer is None and chat is not None and not msg_id:
+                peer = await self._peer_search(client, chat, user_id, name, username)
             if peer is None:
                 raise SendError("peer", "Релеер не может найти получателя (добавьте релеер в чат)")
             invoice = InputInvoiceStarGift(
