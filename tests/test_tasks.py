@@ -126,7 +126,7 @@ def test_referral_paid_after_first_task_once(env):
         return before, await env.t.balance(1), await env.t.ref_stats(1), \
             await env.db.one("SELECT ref_by FROM users WHERE user_id = 3")
     before, after, st, u3 = run(go())
-    assert before == 0 and after == 50 and st == {"invited": 1, "paid": 1} and u3["ref_by"] is None
+    assert before == 0 and after == 50 and st == {"invited": 1, "paid": 1, "earned": 50} and u3["ref_by"] is None
     assert env.bot.dms[-1][0] == 1 and "+50" in env.bot.dms[-1][1]
 
 
@@ -199,7 +199,8 @@ def test_user_screens(env):
     home, tasks, shop, ref = run(go())
     assert "0 ✨" in home[0] and home[1]["inline_keyboard"][0][0]["text"] == "📋 Задания (1)"
     assert tasks[1]["inline_keyboard"][0][0]["text"] == "🔗 Пост · +5 ✨"
-    assert shop[1]["inline_keyboard"][0][0]["text"] == "🧸 Мишка — 100 ✨ 🔒"
+    assert [b["text"] for b in shop[1]["inline_keyboard"][0]] == ["✅ 🎁 Обычные подарки (1)", "💎 НФТ (0)"]
+    assert shop[1]["inline_keyboard"][1][0]["text"] == "🧸 Мишка — 100 ✨ 🔒"
     assert "https://t.me/zvezdych_bot?start=r1" in ref[0]
 
 
@@ -253,4 +254,71 @@ def test_admin_task_wizard(env, monkeypatch):
         return await env.t.all_tasks()
     tasks = run(go())
     assert [(t["kind"], t["title"], t["reward"]) for t in tasks] == [("bot", "Запусти Boinkers", 40)]
-    assert env.t.cfg["ref_reward"] == 25 and "Участников в боте" in out[-1]
+    assert env.t.cfg["ref_reward"] == 25 and "Награда за друга" in out[-1]
+
+
+def test_shop_tabs(env):
+    async def go():
+        await env.t.touch(user(1))
+        await env.t.add_item("gift", "🧸 Мишка", 100, gift={"id": "517", "price": 15})
+        await env.t.add_item("nft", "💎 Pepe #1", 500, item={"slug": "Pepe-1", "title": "Pepe #1", "msg_id": 7})
+        return await env.t.screen_shop(user(1), "n"), await env.t.screen_shop(user(1))
+    nft, default = run(go())
+    kb = nft[1]["inline_keyboard"]
+    assert kb[0][1]["text"] == "✅ 💎 НФТ (1)" and kb[1][0]["text"].startswith("💎 Pepe #1") and len(kb) == 3
+    assert default[1]["inline_keyboard"][1][0]["text"].startswith("🧸 Мишка")
+
+
+def test_ref_rules_pure():
+    cfg = {"ref_reward": 20, "ref_min": {"nft": 1, "gifts": 0, "rating": None},
+           "ref_bonus": [{"kind": "nft", "min": 3, "reward": 100}, {"kind": "rating", "min": 3, "reward": 60}]}
+    assert tk.ref_reward_for(cfg, {"nft": 0, "gifts": 9, "rating": 5})[0] == 0           # нет НФТ - не засчитан
+    assert tk.ref_reward_for(cfg, {"nft": 1, "gifts": 1, "rating": None}) == (20, "")
+    assert tk.ref_reward_for(cfg, {"nft": 1, "gifts": 1, "rating": 4})[0] == 60
+    assert tk.ref_reward_for(cfg, {"nft": 5, "gifts": 1, "rating": 4})[0] == 100            # наибольший бонус
+    assert tk.ref_reward_for(cfg, None)[0] == 0                                             # профиль не виден
+    only_bonus = {"ref_reward": 10, "ref_min": {}, "ref_bonus": [{"kind": "gifts", "min": 5, "reward": 30}]}
+    assert tk.ref_reward_for(only_bonus, None)[0] == 10                                     # без условий - база
+    rating = {"ref_reward": 10, "ref_min": {"rating": 2}, "ref_bonus": []}
+    assert tk.ref_reward_for(rating, {"nft": 0, "gifts": 0, "rating": None})[0] == 0         # скрытый рейтинг
+    assert tk.ref_reward_for(rating, {"nft": 0, "gifts": 0, "rating": 2})[0] == 10
+    assert any("от 3 НФТ" in x for x in tk.ref_rules_text(cfg))
+
+
+def test_ref_with_profile_check(env, monkeypatch):
+    profiles = {2: {"nft": 3, "gifts": 10, "rating": 1}, 3: {"nft": 0, "gifts": 2, "rating": 5}}
+    calls = []
+
+    class Prof:
+        async def profile(self, uid, username, name=None, chat=None):
+            calls.append((uid, chat))
+            if uid == 4:
+                raise SendError("wait", "подождите", wait=30)
+            return profiles[uid]
+    monkeypatch.setattr(tk, "gifter", Prof())
+
+    async def go():
+        await env.t.load()
+        await env.t.save_cfg(ref_reward=10, ref_min={"nft": 0, "gifts": 1, "rating": None},
+                             ref_bonus=[{"kind": "nft", "min": 2, "reward": 100}])
+        await env.t.touch(user(1))
+        for i in (2, 3, 4):
+            await env.t.touch(user(i), ref=1)
+        tid = await env.t.add_task("link", "Пост", "https://t.me/zv/5", 5)
+        for i in (2, 3, 4):
+            env.t.open(i, tid, now=T0)
+            await env.t.check(user(i), tid, now=T0 + 9)
+        pending = await env.db.one("SELECT ref_paid, ref_tries FROM users WHERE user_id = 4")
+        profiles[4] = {"nft": 0, "gifts": 0, "rating": None}
+        monkeypatch.setattr(tk, "gifter", SimpleNamespace(profile=lambda *a, **k: _ret(profiles[4])))
+        await env.t.settle_ref(4)                                  # фоновая повторная проверка
+        return await env.t.balance(1), pending, await env.db.one("SELECT ref_paid, ref_note FROM users WHERE "
+                                                                 "user_id = 4"), await env.t.ref_stats(1)
+
+    async def _ret(x):
+        return x
+    bal, pending, u4, st = run(go())
+    assert bal == 100 + 10 and pending["ref_paid"] == 2 and pending["ref_tries"] == 1     # 2 -> бонус, 3 -> база
+    assert u4["ref_paid"] == 1 and "подарков" in u4["ref_note"]                              # 4 не подошёл
+    assert calls[0] == (2, -100777) and st == {"invited": 3, "paid": 2, "earned": 110}
+    assert "не подошёл" in env.bot.dms[-1][1]

@@ -4,6 +4,8 @@
 - Подписку бот проверяет сам (он должен быть админом в канале). Бот-партнёр и ссылку проверить нельзя - они
   засчитываются по кнопке «Проверить», но не раньше чем через несколько секунд после открытия задания.
 - Друг засчитывается, когда пришёл по ссылке-приглашению впервые и выполнил своё первое задание (от накруток).
+  Можно поставить условия по профилю друга (НФТ, подарки, рейтинг Telegram) и бонусы за «богатый» профиль -
+  профиль смотрит релеер.
 - Баллы меняются только в одной транзакции (нельзя уйти в минус, нельзя купить последний товар дважды). Если подарок
   отправить не вышло - баллы возвращаются, товар - на склад.
 """
@@ -13,12 +15,21 @@ import logging
 import re
 import time
 
+import asyncio
+
 from . import giveaways as gw
 from .errors import ApiError
+from .gifter import SendError, gifter
 
 log = logging.getLogger(__name__)
 CFG_KEY = "tasks_cfg"
-DEFAULTS = {"ref_reward": 50}
+DEFAULTS = {"ref_reward": 50,
+            # кого засчитывать: минимум НФТ / подарков в профиле, минимальный рейтинг (None - не важно)
+            "ref_min": {"nft": 0, "gifts": 0, "rating": None},
+            # бонусы: [{"kind": nft|gifts|rating, "min": N, "reward": X}] - даётся наибольшая подходящая награда
+            "ref_bonus": []}
+REF_KINDS = {"nft": "НФТ в профиле", "gifts": "подарков в профиле", "rating": "рейтинг"}
+REF_TRIES = 6                          # столько раз (раз в 10 минут) пробуем посмотреть профиль друга
 UNIT = "✨"
 KINDS = {"channel": "📢", "bot": "🤖", "link": "🔗"}
 VISIT_SECONDS = 8                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
@@ -31,6 +42,58 @@ def esc(x) -> str:
 
 def pts(n: int) -> str:
     return f"{n} {UNIT}"
+
+
+def needs_profile(cfg: dict) -> bool:
+    m = cfg.get("ref_min") or {}
+    return bool(m.get("nft") or m.get("gifts") or m.get("rating") is not None or cfg.get("ref_bonus"))
+
+
+def cond_text(kind: str, n) -> str:
+    if kind == "rating":
+        return f"рейтинг от {n}"
+    return f"от {n} {'НФТ' if kind == 'nft' else 'подарков'} в профиле"
+
+
+def ref_rules_text(cfg: dict) -> list[str]:
+    m = cfg.get("ref_min") or {}
+    need = [cond_text(k, m[k]) for k in ("nft", "gifts") if m.get(k)]
+    if m.get("rating") is not None:
+        need.append(cond_text("rating", m["rating"]))
+    out = []
+    if need:
+        out.append("Засчитываются друзья, у которых " + ", ".join(need) + ".")
+    for bn in sorted(cfg.get("ref_bonus") or [], key=lambda x: -x["reward"]):
+        out.append(f"Если у друга {cond_text(bn['kind'], bn['min'])} — {pts(bn['reward'])}.")
+    return out
+
+
+def ref_reward_for(cfg: dict, prof: dict | None) -> tuple[int, str]:
+    """Награда за друга по его профилю: (баллы, пояснение). prof None - профиль посмотреть не удалось."""
+    base = int(cfg.get("ref_reward") or 0)
+    if not needs_profile(cfg):
+        return base, ""
+    if prof is None:
+        m = cfg.get("ref_min") or {}
+        if m.get("nft") or m.get("gifts") or m.get("rating") is not None:
+            return 0, "не удалось посмотреть профиль друга (нет username и его нет в чате проекта)"
+        return base, "профиль посмотреть не удалось — без бонусов"
+
+    def value(kind: str) -> int | None:
+        return prof.get(kind)
+
+    m = cfg.get("ref_min") or {}
+    for kind in ("nft", "gifts"):
+        if m.get(kind) and (value(kind) or 0) < m[kind]:
+            return 0, f"у друга {value(kind) or 0} {'НФТ' if kind == 'nft' else 'подарков'}, нужно от {m[kind]}"
+    if m.get("rating") is not None and (value("rating") is None or value("rating") < m["rating"]):
+        return 0, f"рейтинг друга {'скрыт' if value('rating') is None else value('rating')}, нужно от {m['rating']}"
+    best, why = base, ""
+    for bn in cfg.get("ref_bonus") or []:
+        v = value(bn["kind"])
+        if v is not None and v >= bn["min"] and bn["reward"] > best:
+            best, why = bn["reward"], f"бонус: {cond_text(bn['kind'], bn['min'])}"
+    return best, why
 
 
 class Tasks:
@@ -142,7 +205,7 @@ class Tasks:
             if started is None or now - started < VISIT_SECONDS:
                 self.opened.setdefault((user.id, task_id), now)
                 return "Сначала открой ссылку и выполни задание, потом нажми «Проверить»"
-        ref_paid = None
+        ref_pending = None
         async with self.db.tx() as tx:
             cur = await tx.run("INSERT OR IGNORE INTO task_done(task_id, user_id, at) VALUES (?, ?, ?)",
                                (task_id, user.id, int(now)))
@@ -151,15 +214,53 @@ class Tasks:
             await tx.run("UPDATE tasks SET done = done + 1 WHERE id = ?", (task_id,))
             await self.credit(tx, user.id, t["reward"], f"task:{task_id}")
             u = await tx.one("SELECT ref_by, ref_paid FROM users WHERE user_id = ?", (user.id,))
-            reward = int(self.cfg.get("ref_reward") or 0)
-            if u and u["ref_by"] and not u["ref_paid"] and reward > 0:
-                await tx.run("UPDATE users SET ref_paid = 1 WHERE user_id = ?", (user.id,))
-                await self.credit(tx, u["ref_by"], reward, f"ref:{user.id}")
-                ref_paid = (u["ref_by"], reward)
+            if u and u["ref_by"] and not u["ref_paid"]:
+                await tx.run("UPDATE users SET ref_paid = 2 WHERE user_id = ?", (user.id,))   # ждёт проверки
+                ref_pending = user.id
         self.opened.pop((user.id, task_id), None)
-        if ref_paid:
-            await self._send(ref_paid[0], f"👥 Твой друг выполнил первое задание — тебе +{pts(ref_paid[1])}!")
+        if ref_pending:
+            await self.settle_ref(ref_pending)
         return f"✅ Задание выполнено! +{pts(t['reward'])}"
+
+    async def settle_ref(self, friend_id: int) -> None:
+        """Друг выполнил первое задание: смотрим его профиль (если есть условия) и платим пригласившему."""
+        u = await self.db.one("SELECT * FROM users WHERE user_id = ?", (friend_id,))
+        if not u or u["ref_paid"] != 2 or not u["ref_by"]:
+            return
+        prof = None
+        if needs_profile(self.cfg):
+            try:
+                prof = await gifter.profile(friend_id, u["username"], u["name"], chat=self.chat_id())
+            except SendError as e:
+                if e.kind in ("wait", "account", "other") and u["ref_tries"] + 1 < REF_TRIES:
+                    await self.db.run("UPDATE users SET ref_tries = ref_tries + 1 WHERE user_id = ?", (friend_id,))
+                    return          # попробуем позже (фоновая проверка раз в 10 минут)
+                log.info("ref profile %s: %s", friend_id, e.text)
+        reward, why = ref_reward_for(self.cfg, prof)
+        async with self.db.tx() as tx:
+            cur = await tx.run("UPDATE users SET ref_paid = 1, ref_reward = ?, ref_note = ? WHERE user_id = ? "
+                               "AND ref_paid = 2", (reward, why or None, friend_id))
+            if not cur.rowcount:
+                return
+            if reward > 0:
+                await self.credit(tx, u["ref_by"], reward, f"ref:{friend_id}")
+        who = "@" + esc(u["username"]) if u["username"] else esc(u["name"] or "друг")
+        if reward > 0:
+            await self._send(u["ref_by"], f"👥 Твой друг {who} выполнил первое задание — тебе +{pts(reward)}!"
+                             + (f"\n<i>{esc(why)}</i>" if why else ""))
+        else:
+            await self._send(u["ref_by"], f"👥 Друг {who} выполнил первое задание, но не подошёл под условия "
+                                          f"приглашения: {esc(why)}.")
+
+    async def run(self) -> None:
+        """Фон: повторная проверка профилей друзей, которые не удалось посмотреть сразу."""
+        while True:
+            await asyncio.sleep(600)
+            try:
+                for row in await self.db.all("SELECT user_id FROM users WHERE ref_paid = 2"):
+                    await self.settle_ref(row["user_id"])
+            except Exception:  # noqa: BLE001
+                log.exception("ref retry")
 
     # ---------- приглашения ----------
 
@@ -167,8 +268,10 @@ class Tasks:
         return f"https://t.me/{self.username}?start=r{uid}" if self.username else ""
 
     async def ref_stats(self, uid: int) -> dict:
-        row = await self.db.one("SELECT COUNT(*) n, SUM(ref_paid) paid FROM users WHERE ref_by = ?", (uid,))
-        return {"invited": row["n"] or 0, "paid": row["paid"] or 0}
+        row = await self.db.one("SELECT COUNT(*) n, SUM(ref_paid = 1 AND ref_reward > 0) paid, "
+                                "COALESCE(SUM(CASE WHEN ref_paid = 1 THEN ref_reward END), 0) earned "
+                                "FROM users WHERE ref_by = ?", (uid,))
+        return {"invited": row["n"] or 0, "paid": row["paid"] or 0, "earned": row["earned"] or 0}
 
     # ---------- магазин ----------
 
@@ -288,7 +391,7 @@ class Tasks:
         text = (f"⭐ <b>Звёздыч</b>\n\nТвой баланс: <b>{pts(bal)}</b>\n\n"
                 "Выполняй задания, зови друзей и меняй баллы на подарки Telegram!")
         rows = [[{"text": f"📋 Задания ({n})" if n else "📋 Задания", "callback_data": "u:t"}],
-                [{"text": "🎁 Обменять баллы", "callback_data": "u:s"},
+                [{"text": "🛒 Магазин", "callback_data": "u:s"},
                  {"text": "👥 Пригласить друга", "callback_data": "u:r"}]]
         return text, self._kb(rows)
 
@@ -314,14 +417,23 @@ class Tasks:
                                [{"text": "✅ Проверить", "callback_data": f"u:c:{task_id}"}],
                                [{"text": "← К заданиям", "callback_data": "u:t"}]])
 
-    async def screen_shop(self, user):
+    async def screen_shop(self, user, tab: str | None = None):
+        """Магазин с вкладками: g - обычные подарки, n - НФТ."""
         bal = await self.balance(user.id)
         items = await self.items()
-        lines = [f"🎁 <b>Обмен баллов</b>\n\nТвой баланс: <b>{pts(bal)}</b>"]
-        if not items:
-            lines.append("\nПодарков пока нет — скоро появятся!")
-        rows = [[{"text": f"{it['title']} — {pts(it['price'])}" + ("" if bal >= it["price"] else " 🔒"),
-                  "callback_data": f"u:b:{it['id']}"}] for it in items[:30]]
+        gifts = [it for it in items if it["kind"] == "gift"]
+        nfts = [it for it in items if it["kind"] == "nft"]
+        if tab not in ("g", "n"):
+            tab = "n" if nfts and not gifts else "g"
+        shown = gifts if tab == "g" else nfts
+        lines = [f"🛒 <b>Магазин</b>\n\nТвой баланс: <b>{pts(bal)}</b>"]
+        if not shown:
+            lines.append("\n" + ("Обычных подарков пока нет — скоро появятся!" if tab == "g"
+                                 else "НФТ пока нет — скоро появятся!"))
+        rows = [[{"text": ("✅ " if tab == "g" else "") + f"🎁 Обычные подарки ({len(gifts)})", "callback_data": "u:s:g"},
+                 {"text": ("✅ " if tab == "n" else "") + f"💎 НФТ ({len(nfts)})", "callback_data": "u:s:n"}]]
+        rows += [[{"text": f"{it['title']} — {pts(it['price'])}" + ("" if bal >= it["price"] else " 🔒"),
+                   "callback_data": f"u:b:{it['id']}"}] for it in shown[:30]]
         rows.append([{"text": "← Назад", "callback_data": "u:h"}])
         return "\n".join(lines), self._kb(rows)
 
@@ -329,11 +441,17 @@ class Tasks:
         st = await self.ref_stats(user.id)
         link = self.ref_link(user.id)
         reward = int(self.cfg.get("ref_reward") or 0)
+        bonus = max([bn["reward"] for bn in self.cfg.get("ref_bonus") or []] + [0])
+        on = reward > 0 or bonus > 0
+        rules = ref_rules_text(self.cfg)
         text = (f"👥 <b>Пригласи друга</b>\n\nОтправь другу свою ссылку. Когда он запустит бота и выполнит первое "
-                f"задание, тебе начислится <b>+{pts(reward)}</b>.\n\nТвоя ссылка:\n<code>{esc(link)}</code>\n\n"
-                f"Пришли по ссылке: {st['invited']}, засчитано: {st['paid']}") if reward else \
-            "👥 Приглашения друзей сейчас не награждаются."
-        rows = [[{"text": "📤 Отправить другу", "url": f"https://t.me/share/url?url={link}"}]] if reward and link else []
+                f"задание, тебе начислятся баллы: <b>+{pts(reward)}</b>"
+                + (f" (до {pts(bonus)} с бонусом)" if bonus > reward else "") + ".\n"
+                + ("\n" + "\n".join("• " + esc(x) for x in rules) + "\n" if rules else "")
+                + f"\nТвоя ссылка:\n<code>{esc(link)}</code>\n\n"
+                f"Пришли по ссылке: {st['invited']}, засчитано: {st['paid']}, заработано: {pts(st['earned'])}") \
+            if on else "👥 Приглашения друзей сейчас не награждаются."
+        rows = [[{"text": "📤 Отправить другу", "url": f"https://t.me/share/url?url={link}"}]] if on and link else []
         rows.append([{"text": "← Назад", "callback_data": "u:h"}])
         return text, self._kb(rows)
 
@@ -351,8 +469,8 @@ class Tasks:
             note = await self.check(user, int(data[4:]))
             alert = True
             screen = await self.screen_tasks(user) if note.startswith("✅") else None
-        elif data == "u:s":
-            screen = await self.screen_shop(user)
+        elif data == "u:s" or data.startswith("u:s:"):
+            screen = await self.screen_shop(user, data[4:] or None)
         elif data.startswith("u:b:"):
             it = await self.db.one("SELECT * FROM shop WHERE id = ?", (int(data[4:]),))
             if not it:
@@ -365,7 +483,8 @@ class Tasks:
                     screen = (f"Обменять <b>{pts(it['price'])}</b> на «{esc(it['title'])}»?\n\nПодарок придёт тебе в "
                               "Telegram от нашего аккаунта для призов.",
                               self._kb([[{"text": "✅ Обменять", "callback_data": f"u:B:{it['id']}"},
-                                         {"text": "Отмена", "callback_data": "u:s"}]]))
+                                         {"text": "Отмена", "callback_data": "u:s:" + ("n" if it["kind"] == "nft"
+                                                                                         else "g")}]]))
         elif data.startswith("u:B:"):
             try:
                 await self.buy(user, int(data[4:]))
@@ -373,7 +492,8 @@ class Tasks:
             except ApiError as e:
                 note = e.message
             alert = True
-            screen = await self.screen_shop(user)
+            it = await self.db.one("SELECT kind FROM shop WHERE id = ?", (int(data[4:]),))
+            screen = await self.screen_shop(user, "n" if it and it["kind"] == "nft" else "g")
         elif data == "u:r":
             screen = await self.screen_ref(user)
         else:

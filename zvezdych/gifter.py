@@ -253,6 +253,36 @@ class Gifter:
             raise SendError("peer", "Релеер не может найти получателя (добавьте релеер в чат)")
         return peer
 
+    async def profile(self, user_id: int, username: str | None, name: str | None = None, chat=None) -> dict:
+        """Профиль человека глазами релеера: nft - НФТ в профиле, gifts - всего подарков в профиле,
+        rating - уровень рейтинга Telegram (None - не показан). Не нашёлся - SendError("peer")."""
+        from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+        from telethon.tl.functions.users import GetFullUserRequest
+        from telethon.tl.types import StarGiftUnique
+
+        async with self.lock:
+            client = await self._ready()
+            if client is None:
+                raise SendError("account", "Релеер не подключён")
+            peer = await self._resolve(client, user_id, username, chat, None, name)
+            try:
+                full = await client(GetFullUserRequest(peer))
+                rating = getattr(getattr(full.full_user, "stars_rating", None), "level", None)
+                nft, gifts, offset = 0, None, ""
+                for _ in range(5):              # до 500 подарков - НФТ считаем по списку
+                    res = await client(GetSavedStarGiftsRequest(peer=peer, offset=offset, limit=100))
+                    if gifts is None:
+                        gifts = int(getattr(res, "count", 0) or 0)
+                    nft += sum(1 for sg in res.gifts if isinstance(sg.gift, StarGiftUnique))
+                    offset = res.next_offset
+                    if not offset or not res.gifts:
+                        break
+            except SendError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise send_error(e) from e
+        return {"nft": nft, "gifts": gifts or 0, "rating": rating}
+
     async def nfts(self) -> list[dict]:
         """НФТ (уникальные подарки) на релеере: slug, title, msg_id, can_transfer_at, transfer_stars."""
         from telethon.tl.functions.payments import GetSavedStarGiftsRequest

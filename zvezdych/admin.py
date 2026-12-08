@@ -851,9 +851,33 @@ class Admin:
         if not tasks:
             lines.append("Заданий пока нет.")
         ref = int(self.t.cfg.get("ref_reward") or 0)
+        extra = " + условия" if tk.needs_profile(self.t.cfg) else ""
         rows += [[b("➕ Новое задание", "tk:add")],
-                 [b("🛒 Магазин", "tk:shop"), b(f"👥 За друга: {ref} ✨" if ref else "👥 За друга: выкл", "tk:ref")],
+                 [b("🛒 Магазин", "tk:shop"), b((f"👥 За друга: {ref} ✨" if ref else "👥 За друга") + extra, "tk:ref")],
                  [b("💰 Начислить / списать", "tk:adj"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_ref_admin(self):
+        c = self.t.cfg
+        m = c.get("ref_min") or {}
+        rules = tk.ref_rules_text(c)
+        lines = ["👥 <b>Награда за друга</b>", "",
+                 "Друг засчитывается, когда впервые пришёл по ссылке и выполнил первое задание. Если есть условия, "
+                 "релеер смотрит его профиль: НФТ и подарки, которые выставлены в профиле, и рейтинг Telegram.", "",
+                 f"Базовая награда: <b>{int(c.get('ref_reward') or 0)} ✨</b>"]
+        lines += ["", "<b>Условия и бонусы</b> (даётся наибольшая подходящая награда):"]
+        lines += ["• " + esc(x) for x in rules] or ["• нет — засчитывается любой новый человек"]
+        lines += ["", "Чтобы проверить профиль, релеер должен найти друга: у того должен быть username, или он "
+                      "должен быть в чате проекта."]
+        rating = m.get("rating")
+        rows = [[b("✏️ Базовая награда", "tk:ref:base")],
+                [b(f"🔍 Мин. НФТ: {m.get('nft') or 0}", "tk:ref:min:nft"),
+                 b(f"🔍 Мин. подарков: {m.get('gifts') or 0}", "tk:ref:min:gifts")],
+                [b(f"🔍 Мин. рейтинг: {'—' if rating is None else rating}", "tk:ref:min:rating")],
+                [b("➕ Бонус за профиль", "tk:ref:add")]]
+        for i, bn in enumerate(c.get("ref_bonus") or []):
+            rows.append([b(f"🗑 {tk.cond_text(bn['kind'], bn['min'])} → {bn['reward']} ✨", f"tk:ref:del:{i}")])
+        rows.append([b("← Назад", "tk")])
         return "\n".join(lines), kb(rows)
 
     async def screen_task_admin(self, tid: int):
@@ -931,10 +955,36 @@ class Admin:
                                          "Пришли ссылку (https://...)") + " /cancel — отмена.")
             return None
         if data == "tk:ref":
+            return await self.screen_ref_admin()
+        if data == "tk:ref:base":
             self.wait[uid] = ("tk_ref",)
-            await cq.message.answer("Сколько ✨ давать за приглашённого друга (засчитывается, когда друг выполнил "
-                                    "первое задание)? 0 — выключить. /cancel — отмена.")
+            await cq.message.answer("Базовая награда за друга в ✨ (засчитывается, когда друг выполнил первое "
+                                    "задание). 0 — без базовой награды (только бонусы). /cancel — отмена.")
             return None
+        if data.startswith("tk:ref:min:"):
+            kind = data[11:]
+            self.wait[uid] = ("tk_refmin", kind)
+            await cq.message.answer({"nft": "Сколько НФТ минимум должно быть в профиле друга? 0 — не важно.",
+                                     "gifts": "Сколько подарков (любых) минимум в профиле друга? 0 — не важно.",
+                                     "rating": "Минимальный рейтинг Telegram у друга (уровень, например 2)? "
+                                               "«-» — не важно. Скрытый рейтинг не проходит условие."}[kind]
+                                    + " /cancel — отмена.")
+            return None
+        if data == "tk:ref:add":
+            self.wait[uid] = ("tk_refbonus",)
+            await cq.message.answer("Бонус за профиль друга: что, от скольки и сколько ✨. Например:\n"
+                                    "<code>нфт 2 100</code> — от 2 НФТ в профиле → 100 ✨\n"
+                                    "<code>подарки 10 70</code> — от 10 подарков → 70 ✨\n"
+                                    "<code>рейтинг 3 80</code> — рейтинг от 3 → 80 ✨\n/cancel — отмена.",
+                                    parse_mode="HTML")
+            return None
+        if data.startswith("tk:ref:del:"):
+            bonus = list(self.t.cfg.get("ref_bonus") or [])
+            i = int(data[11:])
+            if 0 <= i < len(bonus):
+                bonus.pop(i)
+                await self.t.save_cfg(ref_bonus=bonus)
+            return await self.screen_ref_admin()
         if data == "tk:adj":
             self.wait[uid] = ("tk_adj",)
             await cq.message.answer("Напиши id человека и сколько начислить, например <code>123456789 100</code> "
@@ -981,6 +1031,36 @@ class Admin:
 
         if kind == "tk_ref":
             await self.t.save_cfg(ref_reward=number())
+            self.wait.pop(uid, None)
+            return await self.screen_ref_admin()
+        elif kind == "tk_refmin":
+            what = self.wait[uid][1]
+            mins = dict(self.t.cfg.get("ref_min") or {})
+            if what == "rating":
+                if raw in ("-", "—", ""):
+                    mins["rating"] = None
+                elif re.fullmatch(r"-?\d{1,3}", raw):
+                    mins["rating"] = int(raw)
+                else:
+                    raise ApiError("invalid", "Нужно число (уровень рейтинга) или «-»")
+            else:
+                mins[what] = number()
+            await self.t.save_cfg(ref_min=mins)
+            self.wait.pop(uid, None)
+            return await self.screen_ref_admin()
+        elif kind == "tk_refbonus":
+            m = re.fullmatch(r"(нфт|nft|подарк\w*|gifts?|рейтинг\w*|rating)\s+(-?\d{1,4})\s+(\d{1,9})", raw.lower())
+            if not m:
+                raise ApiError("invalid", "Формат: нфт 2 100, подарки 10 70 или рейтинг 3 80")
+            k = "nft" if m.group(1) in ("нфт", "nft") else "rating" if m.group(1).startswith(("рейт", "rat")) \
+                else "gifts"
+            bonus = list(self.t.cfg.get("ref_bonus") or []) + [{"kind": k, "min": int(m.group(2)),
+                                                               "reward": int(m.group(3))}]
+            if len(bonus) > 10:
+                raise ApiError("invalid", "Не больше 10 бонусов")
+            await self.t.save_cfg(ref_bonus=bonus)
+            self.wait.pop(uid, None)
+            return await self.screen_ref_admin()
         elif kind == "tk_adj":
             m = re.fullmatch(r"(\d{3,20})\s+([+-]?\d{1,9})", raw)
             if not m:

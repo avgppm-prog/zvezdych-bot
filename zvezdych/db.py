@@ -102,7 +102,10 @@ CREATE TABLE IF NOT EXISTS users (
     balance    INTEGER NOT NULL DEFAULT 0,   -- баллы
     earned     INTEGER NOT NULL DEFAULT 0,   -- заработано всего
     ref_by     INTEGER,                      -- кто пригласил
-    ref_paid   INTEGER NOT NULL DEFAULT 0,   -- награда пригласившему выплачена
+    ref_paid   INTEGER NOT NULL DEFAULT 0,   -- 0 - ещё нет, 1 - решено (выплачено или не подошёл), 2 - ждёт проверки
+    ref_reward INTEGER,                      -- сколько получил пригласивший
+    ref_note   TEXT,                         -- почему столько / почему не засчитан
+    ref_tries  INTEGER NOT NULL DEFAULT 0,   -- попыток проверить профиль
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -161,6 +164,7 @@ CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, sta
 MIGRATIONS = {
     "giveaways": {"items": "TEXT"},
     "giveaway_users": {"item": "TEXT"},
+    "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0"},
     "raffles": {"prize_kind": "TEXT NOT NULL DEFAULT 'gift'", "items": "TEXT", "seed": "TEXT", "commit_hash": "TEXT",
                 "check_url": "TEXT", "draw_log": "TEXT"},
 }

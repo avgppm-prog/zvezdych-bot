@@ -149,6 +149,7 @@ async def main() -> None:
     sender = asyncio.create_task(drops.run())
     await giveaways.load()                              # незаконченные раздачи продолжаются
     raffle_task = asyncio.create_task(raffles.run())    # итоги по времени, счётчик участников
+    ref_task = asyncio.create_task(tasks.run())         # повторная проверка профилей приглашённых
     await setup_commands(bot)
     me = await bot.me()
     log.info("Звёздыч запущен: @%s, чат %s", me.username, drops._chat_id() or "не привязан")
@@ -157,6 +158,7 @@ async def main() -> None:
     finally:
         sender.cancel()
         raffle_task.cancel()
+        ref_task.cancel()
         await gifter.close()
         await db.close()
         await bot.session.close()
