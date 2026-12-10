@@ -710,3 +710,22 @@ def test_admin_gate_bot_with_token(env, admin_mod):
                                                                         None)]
     assert deleted == [bad, good] and any("другого бота" in t for t in out)
     assert "🔐 проверка по токену" in screen[0] and "по нажатию" in screen[0] and "AAAA" not in screen[0]
+
+
+def test_parse_bot_links(admin_mod):
+    parse = admin_mod.Admin.parse_bot_link
+    cases = {
+        "https://t.me/GiftBoostapp_bot?startapp=utm-freecase_zvezda": "https://t.me/GiftBoostapp_bot?startapp=utm-freecase_zvezda",
+        "t.me/GiftBoostapp_bot?startapp=utm-freecase_zvezda": "https://t.me/GiftBoostapp_bot?startapp=utm-freecase_zvezda",
+        "https://t.me/partner_bot?start=zv": "https://t.me/partner_bot?start=zv",
+        "https://t.me/partner_bot/app?startapp=ref_1": "https://t.me/partner_bot/app?startapp=ref_1",
+        "https://t.me/partner_bot/": "https://t.me/partner_bot",
+        "@partner_bot": "https://t.me/partner_bot",
+    }
+    for raw, url in cases.items():
+        item = parse(raw)
+        assert item["url"] == url, raw
+    assert parse("https://t.me/GiftBoostapp_bot?startapp=x")["key"] == "bot:giftboostapp_bot"
+    for bad in ("https://t.me/somechannel", "привет", "https://example.com/x_bot"):
+        with pytest.raises(ApiError):
+            parse(bad)

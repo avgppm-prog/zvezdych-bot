@@ -603,12 +603,13 @@ class Admin:
     @staticmethod
     def parse_bot_link(raw: str) -> dict:
         """Ссылка на бота (можно с ?start=…) или @имя_bot -> условие «запустить бота» (без токена)."""
-        m = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})(\?start=[\w-]{1,64})?/?|"
-                         r"@([A-Za-z][A-Za-z0-9_]{3,31})", raw)
+        m = re.fullmatch(r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})"
+                         r"((?:/[A-Za-z0-9_]{1,64})?/?(?:\?\S*)?)|@([A-Za-z][A-Za-z0-9_]{3,31})", raw.strip())
         name = (m.group(1) or m.group(3)) if m else None
         if not name or not name.lower().endswith("bot"):
-            raise ApiError("invalid", "Нужна ссылка на бота: https://t.me/имя_bot?start=… или @имя_bot")
-        url = f"https://t.me/{name}" + ((m.group(2) or "") if m.group(1) else "")
+            raise ApiError("invalid", "Нужна ссылка на бота: https://t.me/имя_bot?start=… (или ?startapp=…, "
+                                      "t.me/имя_bot/app) или @имя_bot")
+        url = f"https://t.me/{name}" + ((m.group(2) or "").rstrip("/") if m.group(1) else "")
         key = f"bot:{name.lower()}"
         return {"kind": "bot", "id": key, "key": key, "title": "@" + name, "username": name, "url": url, "token": None}
 
@@ -1229,7 +1230,8 @@ class Admin:
                 self.wait.pop(uid, None)
                 return await self.screen_gate_admin()
             if ch.get("kind") == "bot" and raw not in ("-", "—") and not re.fullmatch(
-                    rf"(https?://)?(t\.me|telegram\.me)/{re.escape(ch['username'])}(\?start=[\w-]{{1,64}})?/?", raw, re.I):
+                    rf"(https?://)?(www\.)?(t\.me|telegram\.me)/{re.escape(ch['username'])}"
+                    r"((/[A-Za-z0-9_]{1,64})?/?(\?\S*)?)", raw, re.I):
                 raise ApiError("invalid", f"Нужна ссылка на этого же бота: https://t.me/{ch['username']}?start=…")
             if raw in ("-", "—"):
                 if not ch.get("url"):
