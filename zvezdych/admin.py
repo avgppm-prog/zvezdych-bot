@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import drops as dr
 from . import giveaways as gw
+from . import broadcast as bc
 from . import media
 from . import tasks as tk
 from . import raffles as rf
@@ -111,8 +112,10 @@ def who(row: dict) -> str:
 
 class Admin:
     def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids, raffles: "rf.Raffles" = None,
-                 tasks: "tk.Tasks" = None):
+                 tasks: "tk.Tasks" = None, broadcasts: "bc.Broadcasts" = None):
         self.d = drops
+        self.bc = broadcasts
+        self.bdrafts: dict[int, dict] = {}      # черновик рассылки
         self.t = tasks
         self.tdrafts: dict[int, dict] = {}      # черновик задания / товара
         self.g = giveaways
@@ -165,7 +168,7 @@ class Admin:
         rows = [
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
             [b("🎲 Розыгрыши", "rf"), b("📋 Задания и баллы", "tk")],
-            [b("📈 Пользователи и рефералы", "st")],
+            [b("📈 Пользователи и рефералы", "st"), b("📣 Рассылка", "bc")],
             [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
@@ -1238,6 +1241,108 @@ class Admin:
         self.wait.pop(uid, None)
         return await self.screen_tasks_admin()
 
+    # ---------- рассылка ----------
+
+    async def screen_bc(self):
+        lines = ["📣 <b>Рассылка</b>", "",
+                 "Пришли боту сообщение — он разошлёт его точной копией (текст, фото, видео, премиум-эмодзи, "
+                 "форматирование) всем, кто запускал бота. Можно добавить кнопку-ссылку и выбрать, кому слать.", ""]
+        icons = {"running": "▶️", "done": "✅", "stopped": "⛔"}
+        for r in await self.bc.recent():
+            p = r["progress"]
+            lines.append(f"{icons.get(r['status'], '')} #{r['id']} {when(r['created_at'])} · "
+                         f"{esc(bc.AUDIENCES.get(r['audience'], ''))} · доставлено {p.get('sent', 0)} / {r['total']}"
+                         + (f" · заблокировали {p['blocked']}" if p.get("blocked") else ""))
+        rows = [[b("⛔ Остановить рассылку", "bc:stop")]] if self.bc.running() else []
+        rows += [[b("➕ Новая рассылка", "bc:new")], [b("🔄 Обновить", "bc"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_bc_draft(self, uid: int):
+        d = self.bdrafts.get(uid)
+        if not d:
+            return await self.screen_bc()
+        n = len(await self.bc.audience(d["audience"]))
+        btn = f"{esc(d['button_text'])} → {esc(d['button_url'])}" if d.get("button_text") else "нет"
+        text = ("📣 <b>Новая рассылка</b>\n\nСообщение — то, что ты прислал выше (нажми «👁 Предпросмотр», чтобы "
+                f"увидеть, как его получат).\n\nКому: <b>{esc(bc.AUDIENCES[d['audience']])}</b> — {n} чел.\n"
+                f"Кнопка: {btn}\n\n⚠️ Не удаляй исходное сообщение, пока рассылка не закончится.")
+        rows = [[b(f"👥 Кому: {bc.AUDIENCES[d['audience']]}", "bc:aud")],
+                [b("🔘 Кнопка-ссылка", "bc:btn"), b("👁 Предпросмотр", "bc:prev")],
+                [b(f"🚀 Отправить ({n})", "bc:go"), b("✖️ Отмена", "bc:x")]]
+        return text, kb(rows)
+
+    async def on_bc_button(self, cq: CallbackQuery, data: str):
+        uid = cq.from_user.id
+        d = self.bdrafts.get(uid)
+        if data == "bc":
+            return await self.screen_bc()
+        if data == "bc:stop":
+            ok = await self.bc.stop()
+            await cq.answer("Останавливаю рассылку" if ok else "Рассылка не идёт", show_alert=True)
+            return await self.screen_bc()
+        if data == "bc:new":
+            self.wait[uid] = ("bc_msg",)
+            await cq.message.answer("Пришли сообщение для рассылки — ровно так, как его должны увидеть люди: текст, "
+                                    "фото или видео с подписью, жирный, ссылки, премиум-эмодзи. /cancel — отмена.")
+            return None
+        if d is None:
+            await cq.answer("Черновик устарел — начни заново", show_alert=True)
+            return await self.screen_bc()
+        if data == "bc:d":
+            return await self.screen_bc_draft(uid)
+        if data == "bc:aud":
+            order = list(bc.AUDIENCES)
+            d["audience"] = order[(order.index(d["audience"]) + 1) % len(order)]
+        elif data == "bc:btn":
+            self.wait[uid] = ("bc_btn",)
+            await cq.message.answer("Кнопка под сообщением: текст и ссылка через «|», например\n"
+                                    "<code>🎁 Забрать подарок | https://t.me/zvezdych_bot?start=go</code>\n"
+                                    "«-» — без кнопки. /cancel — отмена.", parse_mode="HTML")
+            return None
+        elif data == "bc:prev":
+            try:
+                await self.bc.preview(cq.message.chat.id, d)
+            except Exception as e:  # noqa: BLE001
+                await cq.message.answer(f"Не получилось показать: {esc(e)}")
+            return None
+        elif data == "bc:go":
+            n = len(await self.bc.audience(d["audience"]))
+            return (f"Отправить рассылку <b>{n}</b> людям ({esc(bc.AUDIENCES[d['audience']])})? Отменить уже "
+                    "отправленное нельзя, но рассылку можно остановить.",
+                    kb([[b("✅ Да, отправить", "bc:go!"), b("Нет", "bc:d")]]))
+        elif data == "bc:go!":
+            bid = await self.bc.create(d, uid)
+            self.bdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            await cq.answer(f"📣 Рассылка #{bid} пошла! Прогресс пришлю сообщением.", show_alert=True)
+            return await self.screen_bc()
+        elif data == "bc:x":
+            self.bdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            return await self.screen_bc()
+        return await self.screen_bc_draft(uid)
+
+    async def on_bc_input(self, message: Message, kind: str):
+        uid = message.from_user.id
+        if kind == "bc_msg":
+            self.bdrafts[uid] = {"from_chat": message.chat.id, "message_id": message.message_id, "audience": "all",
+                                 "button_text": None, "button_url": None}
+        elif kind == "bc_btn":
+            d = self.bdrafts.get(uid)
+            if d is None:
+                self.wait.pop(uid, None)
+                return await self.screen_bc()
+            raw = (message.text or "").strip()
+            if raw in ("-", "—"):
+                d["button_text"] = d["button_url"] = None
+            else:
+                m = re.fullmatch(r"(.{1,40}?)\s*\|\s*((?:https?|tg)://\S+)", raw)
+                if not m:
+                    raise ApiError("invalid", "Формат: Текст кнопки | https://ссылка")
+                d["button_text"], d["button_url"] = m.group(1).strip(), m.group(2)
+        self.wait.pop(uid, None)
+        return await self.screen_bc_draft(uid)
+
     # ---------- статистика ----------
 
     async def screen_stats(self, period: str = "all"):
@@ -1291,8 +1396,9 @@ class Admin:
             await self.show(cq, await self.screen_stats(data[3:] or "all"))
             await cq.answer()
             return
-        if data.split(":")[0] in ("ga", "rf", "tk"):
-            handler = {"ga": self.on_ga_button, "rf": self.on_rf_button, "tk": self.on_tk_button}[data.split(":")[0]]
+        if data.split(":")[0] in ("ga", "rf", "tk", "bc"):
+            handler = {"ga": self.on_ga_button, "rf": self.on_rf_button, "tk": self.on_tk_button,
+                       "bc": self.on_bc_button}[data.split(":")[0]]
             screen = await handler(cq, data)
             if screen is None:
                 await cq.answer()
@@ -1411,9 +1517,9 @@ class Admin:
         if not what:
             return
         try:
-            if what[0].startswith(("rf_", "tk_")):
-                screen = await (self.on_rf_input(message, what[0]) if what[0].startswith("rf_")
-                                else self.on_tk_input(message, what[0]))
+            if what[0].startswith(("rf_", "tk_", "bc_")):
+                screen = await {"rf": self.on_rf_input, "tk": self.on_tk_input,
+                                "bc": self.on_bc_input}[what[0][:2]](message, what[0])
                 if screen:
                     await message.answer(screen[0], reply_markup=screen[1], parse_mode="HTML",
                                          disable_web_page_preview=True)
@@ -1501,6 +1607,7 @@ class Admin:
             self.drafts.pop(message.from_user.id, None)
             self.rdrafts.pop(message.from_user.id, None)
             self.tdrafts.pop(message.from_user.id, None)
+            self.bdrafts.pop(message.from_user.id, None)
             text, markup = await self.screen_main()
             await message.answer("Отменил.")
             await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)

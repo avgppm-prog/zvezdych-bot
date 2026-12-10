@@ -13,6 +13,7 @@ from .db import Database
 from .drops import ChatDrops
 from .gifter import gifter
 from .giveaways import Giveaways
+from .broadcast import Broadcasts
 from .checkpage import Telegraph
 from .raffles import Raffles
 from .tasks import Tasks
@@ -132,6 +133,7 @@ async def main() -> None:
         await tasks.touch(message.from_user)
         await tasks.send_home(message)
     raffles.after_join = after_join
+    broadcasts = Broadcasts(db, bot)
     if config.CHAT and not drops._chat_id():
         try:
             chat = await bot.get_chat(int(config.CHAT) if config.CHAT.lstrip("-").isdigit() else config.CHAT)
@@ -143,13 +145,14 @@ async def main() -> None:
     dp.include_router(drops.router())                    # /droppost, /dropbutton
     dp.include_router(raffles.router())                  # /start rf<id> - участие в розыгрыше, для всех
     dp.include_router(tasks.router(lambda uid: uid in config.OWNER_IDS))   # /start, задания, обмен - для всех
-    dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS, raffles, tasks).router())
+    dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS, raffles, tasks, broadcasts).router())
     dp.include_router(group_router(drops, bot))
 
     sender = asyncio.create_task(drops.run())
     await giveaways.load()                              # незаконченные раздачи продолжаются
     raffle_task = asyncio.create_task(raffles.run())    # итоги по времени, счётчик участников
     ref_task = asyncio.create_task(tasks.run())         # повторная проверка профилей приглашённых
+    await broadcasts.load()                             # незаконченная рассылка продолжается
     await setup_commands(bot)
     me = await bot.me()
     log.info("Звёздыч запущен: @%s, чат %s", me.username, drops._chat_id() or "не привязан")

@@ -144,7 +144,7 @@ class Tasks:
             await self.db.run("INSERT OR IGNORE INTO users(user_id, username, name, ref_by, created_at) "
                               "VALUES (?, ?, ?, ?, ?)", (user.id, user.username, name, ok_ref, int(time.time())))
         else:
-            await self.db.run("UPDATE users SET username = ?, name = ? WHERE user_id = ?",
+            await self.db.run("UPDATE users SET username = ?, name = ?, blocked = 0 WHERE user_id = ?",
                               (user.username, name, user.id))
         return await self.db.one("SELECT * FROM users WHERE user_id = ?", (user.id,))
 

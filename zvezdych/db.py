@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS users (
     ref_reward INTEGER,                      -- сколько получил пригласивший
     ref_note   TEXT,                         -- почему столько / почему не засчитан
     ref_tries  INTEGER NOT NULL DEFAULT 0,   -- попыток проверить профиль
+    blocked    INTEGER NOT NULL DEFAULT 0,   -- заблокировал бота (рассылки пропускают)
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -168,6 +169,26 @@ CREATE TABLE IF NOT EXISTS proofs (
     reviewed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS proofs_status ON proofs(status, id);
+CREATE TABLE IF NOT EXISTS broadcasts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at  INTEGER NOT NULL,
+    owner_id    INTEGER,
+    from_chat   INTEGER NOT NULL,        -- откуда копировать сообщение (личка владельца)
+    message_id  INTEGER NOT NULL,
+    button_text TEXT,
+    button_url  TEXT,
+    audience    TEXT NOT NULL,           -- all | active | balance
+    status      TEXT NOT NULL,           -- running | done | stopped
+    total       INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS broadcast_users (
+    broadcast_id INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    status       TEXT NOT NULL,          -- wait | sending | sent | blocked | failed | unclear
+    PRIMARY KEY (broadcast_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS broadcast_users_wait ON broadcast_users(broadcast_id, status, user_id);
 CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """
@@ -179,7 +200,8 @@ MIGRATIONS = {
     "giveaway_users": {"item": "TEXT"},
     "tasks": {"descr": "TEXT"},
     "proofs": {"files": "TEXT"},
-    "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0"},
+    "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0",
+              "blocked": "INTEGER NOT NULL DEFAULT 0"},
     "raffles": {"prize_kind": "TEXT NOT NULL DEFAULT 'gift'", "items": "TEXT", "seed": "TEXT", "commit_hash": "TEXT",
                 "check_url": "TEXT", "draw_log": "TEXT"},
 }
