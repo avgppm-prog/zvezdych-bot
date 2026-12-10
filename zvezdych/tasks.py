@@ -121,7 +121,9 @@ class Tasks:
         self.wait_proof: dict[int, int] = {}     # кто сейчас присылает фото: user -> task
         self.proof_files: dict[int, list[str]] = {}   # собранные фото: user -> file_id
         self.proof_timer: dict[int, asyncio.Task] = {}
-        self.gate_ok: dict[int, float] = {}      # кто недавно прошёл обязательную подписку (не дёргаем Telegram)
+        self.gate_ok: dict[int, float] = {}
+        self.gate_seen: dict[int, float] = {}    # когда человеку показали условия (для ботов без проверки)
+        self.bot_api = None                      # async f(token, method, params) -> dict; по умолчанию - HTTP      # кто недавно прошёл обязательную подписку (не дёргаем Telegram)
         giveaways.hooks.append(self.on_delivered)
 
     async def load(self) -> None:
@@ -170,8 +172,35 @@ class Tasks:
 
     # ---------- обязательная подписка ----------
 
+    async def call_bot_api(self, token: str, method: str, params: dict) -> dict:
+        """Запрос к Bot API другого бота (бота-партнёра владельца) - чтобы проверить, запускал ли его человек."""
+        if self.bot_api is not None:
+            return await self.bot_api(token, method, params)
+        import aiohttp
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+            async with s.post(f"https://api.telegram.org/bot{token}/{method}", data=params) as r:
+                return await r.json(content_type=None)
+
+    async def started_bot(self, token: str, uid: int) -> bool | None:
+        """Запускал ли человек бота с этим токеном: True / False / None - не удалось узнать."""
+        try:
+            res = await self.call_bot_api(token, "getChat", {"chat_id": uid})
+        except Exception as e:  # noqa: BLE001
+            log.warning("gate bot check: %s", type(e).__name__)
+            return None
+        if res.get("ok"):
+            return True
+        desc = str(res.get("description", "")).lower()
+        if "chat not found" in desc or "user not found" in desc or "blocked" in desc:
+            return False
+        log.warning("gate bot check: %s", desc[:100])
+        return None
+
     async def gate_missing(self, uid: int, fresh: bool = False) -> list[dict]:
-        """Каналы обязательной подписки, на которые человек не подписан. Владельцев не проверяем."""
+        """Условия обязательной подписки, которые человек не выполнил. Владельцев не проверяем.
+        Каналы - подписка (проверяет бот); боты - запуск: с токеном бота-партнёра проверяем по-настоящему,
+        без токена - засчитываем по «Я выполнил» (см. gate_confirm)."""
         channels = self.cfg.get("gate") or []
         if not channels or uid in set(self.owner_ids()):
             return []
@@ -179,6 +208,15 @@ class Tasks:
             return []
         missing = []
         for ch in channels:
+            if ch.get("kind") == "bot":
+                if ch.get("token"):
+                    ok = await self.started_bot(ch["token"], uid) is not False     # не узнали - не запираем
+                else:
+                    ok = bool(await self.db.one("SELECT 1 FROM gate_done WHERE user_id = ? AND item = ?",
+                                                (uid, ch["key"])))
+                if not ok:
+                    missing.append(ch)
+                continue
             try:
                 m = await self.bot.get_chat_member(ch["id"], uid)
                 status = getattr(m.status, "value", m.status)
@@ -194,14 +232,34 @@ class Tasks:
             self.gate_ok[uid] = time.time()
         return missing
 
-    def gate_screen(self, missing: list[dict]):
-        text = ("🔒 <b>Чтобы пользоваться ботом, подпишись на " + ("канал" if len(missing) == 1 else "каналы")
-                + ":</b>\n\n" + "\n".join(f"• {esc(c.get('title') or c.get('username'))}" for c in missing)
-                + "\n\nПотом нажми «✅ Я подписался».")
-        rows = [[{"text": f"📢 {c.get('title') or c.get('username')}",
+    async def gate_confirm(self, uid: int, now: float | None = None) -> None:
+        """«Я выполнил»: боты без проверки засчитываем, если условия показали хотя бы VISIT_SECONDS назад."""
+        now = time.time() if now is None else now
+        seen = self.gate_seen.get(uid)
+        if seen is None or now - seen < VISIT_SECONDS:
+            return
+        for ch in self.cfg.get("gate") or []:
+            if ch.get("kind") == "bot" and not ch.get("token"):
+                await self.db.run("INSERT OR IGNORE INTO gate_done(user_id, item, at) VALUES (?, ?, ?)",
+                                  (uid, ch["key"], int(now)))
+
+    def gate_screen(self, missing: list[dict], uid: int | None = None, now: float | None = None):
+        if uid is not None:
+            self.gate_seen.setdefault(uid, time.time() if now is None else now)
+        chans = [c for c in missing if c.get("kind") != "bot"]
+        bots = [c for c in missing if c.get("kind") == "bot"]
+        need = []
+        if chans:
+            need.append("подпишись на " + ("канал" if len(chans) == 1 else "каналы"))
+        if bots:
+            need.append("запусти " + ("бота" if len(bots) == 1 else "ботов"))
+        text = ("🔒 <b>Чтобы пользоваться ботом, " + " и ".join(need) + ":</b>\n\n"
+                + "\n".join(f"• {esc(c.get('title') or c.get('username'))}" for c in missing)
+                + "\n\nПотом нажми «✅ Я выполнил».")
+        rows = [[{"text": ("🤖 " if c.get("kind") == "bot" else "📢 ") + f"{c.get('title') or c.get('username')}",
                   "url": c.get("url") or f"https://t.me/{c.get('username')}"}] for c in missing
                 if c.get("url") or c.get("username")]
-        rows.append([{"text": "✅ Я подписался", "callback_data": "u:g"}])
+        rows.append([{"text": "✅ Я выполнил", "callback_data": "u:g"}])
         return text, self._kb(rows)
 
     # ---------- задания ----------
@@ -672,14 +730,17 @@ class Tasks:
         data, user = cq.data, cq.from_user
         await self.touch(user)
         note, alert = None, False
+        if data == "u:g":
+            await self.gate_confirm(user.id)
         missing = await self.gate_missing(user.id, fresh=data == "u:g")
         if missing:
-            screen = self.gate_screen(missing)
+            screen = self.gate_screen(missing, user.id)
             if data == "u:g":
-                note, alert = "Подписка не найдена — подпишись и нажми ещё раз", True
+                note, alert = "Условия ещё не выполнены — подпишись / запусти бота и нажми ещё раз", True
             data = "-"
         elif data == "u:g":
-            note = "✅ Спасибо за подписку!"
+            self.gate_seen.pop(user.id, None)
+            note = "✅ Спасибо, всё выполнено!"
             screen = await self.screen_home(user)
             data = "-"
         if data == "-":
@@ -751,7 +812,8 @@ class Tasks:
 
     async def send_home(self, message) -> None:
         missing = await self.gate_missing(message.from_user.id)
-        text, kb = self.gate_screen(missing) if missing else await self.screen_home(message.from_user)
+        text, kb = self.gate_screen(missing, message.from_user.id) if missing else \
+            await self.screen_home(message.from_user)
         await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
     def router(self, is_owner):

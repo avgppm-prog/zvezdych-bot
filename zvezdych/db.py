@@ -189,6 +189,12 @@ CREATE TABLE IF NOT EXISTS broadcast_users (
     PRIMARY KEY (broadcast_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS broadcast_users_wait ON broadcast_users(broadcast_id, status, user_id);
+CREATE TABLE IF NOT EXISTS gate_done (
+    user_id INTEGER NOT NULL,
+    item    TEXT NOT NULL,               -- условие «запустить бота» без проверки: bot:<username>
+    at      INTEGER NOT NULL,
+    PRIMARY KEY (user_id, item)
+);
 CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """

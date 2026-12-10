@@ -861,22 +861,30 @@ class Admin:
         if pending:
             rows.append([b(f"📸 Фото на проверке: {pending}", "tk:proofs")])
         rows += [[b("➕ Новое задание", "tk:add")],
-                 [b(f"🔒 Обязательная подписка ({len(gate)})" if gate else "🔒 Обязательная подписка: выкл", "tk:gate")],
+                 [b(f"🔒 Обязательные условия ({len(gate)})" if gate else "🔒 Обязательные условия: выкл", "tk:gate")],
                  [b("🛒 Магазин", "tk:shop"), b((f"👥 За друга: {ref} ✨" if ref else "👥 За друга") + extra, "tk:ref")],
                  [b("💰 Начислить / списать", "tk:adj"), b("← Назад", "m")]]
         return "\n".join(lines), kb(rows)
 
     async def screen_gate_admin(self):
         gate = self.t.cfg.get("gate") or []
-        lines = ["🔒 <b>Обязательная подписка</b>", "",
-                 "Пока человек не подписан на все эти каналы, бот не пустит его в меню, задания, магазин и "
-                 "приглашения — покажет каналы и кнопку «✅ Я подписался». На участие в розыгрышах не действует "
-                 "(там своя подписка в настройках розыгрыша). Владельцев не проверяет.", "",
-                 "Бот должен быть админом в каждом канале.", ""]
-        lines += [f"• {esc(c['title'])} → {esc(c.get('url') or 'без кнопки')}" for c in gate] \
-            or ["Каналов нет — бот пускает всех."]
-        rows = [[b(f"🔗 {c['title']}", f"tk:gate:link:{i}"), b("🗑", f"tk:gate:del:{i}")] for i, c in enumerate(gate)]
-        rows += [[b("➕ Добавить канал", "tk:gate:add")], [b("← Назад", "tk")]]
+        lines = ["🔒 <b>Обязательные условия</b>", "",
+                 "Пока человек не подписан на все каналы и не запустил всех ботов из списка, бот не пустит его в меню, "
+                 "задания, магазин и приглашения — покажет условия и кнопку «✅ Я выполнил». На участие в розыгрышах "
+                 "не действует (там своя подписка в настройках розыгрыша). Владельцев не проверяет.", "",
+                 "📢 Канал — бот проверяет подписку сам (он должен быть админом канала).",
+                 "🤖 Бот — с токеном бота проверка настоящая (запускал или нет); без токена засчитывается по "
+                 "«Я выполнил», но не раньше чем через несколько секунд после показа условий.", ""]
+
+        def line(c):
+            if c.get("kind") == "bot":
+                mode = "🔐 проверка по токену" if c.get("token") else "по нажатию"
+                return f"• 🤖 {esc(c['title'])} → {esc(c.get('url'))} · {mode}"
+            return f"• 📢 {esc(c['title'])} → {esc(c.get('url') or 'без кнопки')}"
+        lines += [line(c) for c in gate] or ["Условий нет — бот пускает всех."]
+        rows = [[b(("🤖 " if c.get("kind") == "bot" else "🔗 ") + c["title"], f"tk:gate:link:{i}"),
+                 b("🗑", f"tk:gate:del:{i}")] for i, c in enumerate(gate)]
+        rows += [[b("➕ Канал", "tk:gate:add"), b("➕ Бот", "tk:gate:bot")], [b("← Назад", "tk")]]
         return "\n".join(lines), kb(rows)
 
     async def screen_ref_admin(self):
@@ -1002,6 +1010,12 @@ class Admin:
             await cq.message.answer("Пришли @username канала, ссылку t.me/... или перешли сообщение из него. Бот "
                                     "должен быть админом канала — иначе он не проверит подписку. /cancel — отмена.")
             return None
+        if data == "tk:gate:bot":
+            self.wait[uid] = ("tk_gatebot",)
+            await cq.message.answer("Пришли ссылку на бота, которого нужно запустить — можно с реф-параметром, "
+                                    "например <code>https://t.me/partner_bot?start=zv</code> (или просто @partner_bot). "
+                                    "/cancel — отмена.", parse_mode="HTML", disable_web_page_preview=True)
+            return None
         if data.startswith("tk:gate:link:"):
             gate = self.t.cfg.get("gate") or []
             i = int(data[13:])
@@ -1118,11 +1132,61 @@ class Admin:
                                     ". У закрытого канала без своей ссылки кнопки не будет — пришли ссылку.")
                                  + "\n/cancel — отмена.", parse_mode="HTML", disable_web_page_preview=True)
             return None
+        elif kind == "tk_gatebot":
+            m = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})(\?start=[\w-]{1,64})?/?|"
+                             r"@([A-Za-z][A-Za-z0-9_]{3,31})", raw)
+            name = (m.group(1) or m.group(3)) if m else None
+            if not name or not name.lower().endswith("bot"):
+                raise ApiError("invalid", "Нужна ссылка на бота: https://t.me/имя_bot?start=… или @имя_bot")
+            url = f"https://t.me/{name}" + ((m.group(2) or "") if m.group(1) else "")
+            key = f"bot:{name.lower()}"
+            gate = self.t.cfg.get("gate") or []
+            if len([x for x in gate if x["id"] != key]) >= 10:
+                raise ApiError("invalid", "Не больше 10 условий")
+            self.tdrafts[uid] = {"gate": {"kind": "bot", "id": key, "key": key, "title": "@" + name, "username": name,
+                                          "url": url, "token": None}}
+            self.wait[uid] = ("tk_gatetoken",)
+            await message.answer(f"Бот: @{esc(name)}.\n\nЕсли это <b>твой</b> бот — пришли его токен от @BotFather: "
+                                 "тогда я буду проверять, что человек его действительно запустил (сообщение с токеном "
+                                 "сразу удалю). Если бот чужой — пришли «-», засчитаю по кнопке «Я выполнил».\n"
+                                 "/cancel — отмена.", parse_mode="HTML")
+            return None
+        elif kind == "tk_gatetoken":
+            ch = (self.tdrafts.get(uid) or {}).get("gate")
+            if not ch:
+                self.wait.pop(uid, None)
+                return await self.screen_gate_admin()
+            if raw not in ("-", "—"):
+                try:
+                    await message.delete()          # токен не оставляем в переписке
+                except Exception:  # noqa: BLE001
+                    pass
+                if not re.fullmatch(r"\d{5,15}:[\w-]{30,60}", raw):
+                    raise ApiError("invalid", "Это не похоже на токен бота (вида 123456:AAH…). Пришли токен или «-»")
+                try:
+                    me = await self.t.call_bot_api(raw, "getMe", {})
+                except Exception:  # noqa: BLE001
+                    me = {}
+                if not me.get("ok"):
+                    raise ApiError("invalid", "Telegram не принял этот токен — проверь его у @BotFather")
+                if str(me["result"].get("username", "")).lower() != ch["username"].lower():
+                    raise ApiError("invalid", f"Это токен другого бота (@{me['result'].get('username')}), а нужен "
+                                              f"@{ch['username']}")
+                ch["token"] = raw
+            gate = [x for x in self.t.cfg.get("gate") or [] if x["id"] != ch["id"]] + [ch]
+            await self.t.save_cfg(gate=gate)
+            self.t.gate_ok.clear()
+            self.tdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            return await self.screen_gate_admin()
         elif kind == "tk_gatelink":
             ch = (self.tdrafts.get(uid) or {}).get("gate")
             if not ch:
                 self.wait.pop(uid, None)
                 return await self.screen_gate_admin()
+            if ch.get("kind") == "bot" and raw not in ("-", "—") and not re.fullmatch(
+                    rf"(https?://)?(t\.me|telegram\.me)/{re.escape(ch['username'])}(\?start=[\w-]{{1,64}})?/?", raw, re.I):
+                raise ApiError("invalid", f"Нужна ссылка на этого же бота: https://t.me/{ch['username']}?start=…")
             if raw in ("-", "—"):
                 if not ch.get("url"):
                     raise ApiError("invalid", "У этого канала нет стандартной ссылки — пришли свою")

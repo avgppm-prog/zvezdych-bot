@@ -417,7 +417,7 @@ def test_gate_blocks_menu_until_subscribed(env):
     text, kb = a.screens[-1]
     assert "подпишись на канал" in text and kb["inline_keyboard"][0][0]["url"] == "https://t.me/zvezd"
     assert kb["inline_keyboard"][-1][0]["callback_data"] == "u:g"
-    assert "не найдена" in b.answers[-1] and "🔒" in b.screens[-1][0]
+    assert "не выполнены" in b.answers[-1] and "🔒" in b.screens[-1][0]
     assert "Спасибо" in c.answers[-1] and "Твой баланс" in c.screens[-1][0]
     assert "Магазин" in d.screens[-1][0] and owner == [] and broken == []
 
@@ -614,3 +614,99 @@ def test_stats_and_ref_leaders(env, admin_mod, monkeypatch):
     text, kb = screen
     assert "Всего в боте: <b>8</b>" in text and "за 7 дней" in text and "🥇 U2" in text and "🥈 @alpha" in text
     assert kb["inline_keyboard"][0][1]["text"] == "✅ 7 дней"
+
+
+def test_gate_bot_with_token_is_verified(env):
+    started = {7}
+    calls = []
+
+    async def api(token, method, params):
+        calls.append((token, method, params))
+        if params["chat_id"] in started:
+            return {"ok": True, "result": {"id": params["chat_id"]}}
+        return {"ok": False, "description": "Bad Request: chat not found"}
+    env.t.bot_api = api
+    item = {"kind": "bot", "id": "bot:partner_bot", "key": "bot:partner_bot", "title": "@partner_bot",
+            "username": "partner_bot", "url": "https://t.me/partner_bot?start=zv", "token": "123:SECRET"}
+
+    async def go():
+        await env.t.load()
+        await env.t.save_cfg(gate=[item])
+        a = await env.t.gate_missing(5, fresh=True)
+        b = await env.t.gate_missing(7, fresh=True)
+        return a, b
+    a, b = run(go())
+    assert [x["key"] for x in a] == ["bot:partner_bot"] and b == []
+    assert calls[0] == ("123:SECRET", "getChat", {"chat_id": 5})
+    text, kb = env.t.gate_screen(a, 5)
+    assert "запусти бота" in text and kb["inline_keyboard"][0][0] == {"text": "🤖 @partner_bot",
+                                                                      "url": "https://t.me/partner_bot?start=zv"}
+    assert "SECRET" not in text
+
+
+def test_gate_bot_without_token_needs_time(env):
+    item = {"kind": "bot", "id": "bot:other_bot", "key": "bot:other_bot", "title": "@other_bot",
+            "username": "other_bot", "url": "https://t.me/other_bot", "token": None}
+
+    async def go():
+        await env.t.load()
+        await env.t.save_cfg(gate=[item])
+        env.t.gate_screen(await env.t.gate_missing(5, fresh=True), 5, now=T0)       # показали условия
+        await env.t.gate_confirm(5, now=T0 + 2)                                     # сразу «Я выполнил» - рано
+        early = await env.t.gate_missing(5, fresh=True)
+        await env.t.gate_confirm(5, now=T0 + 10)
+        late = await env.t.gate_missing(5, fresh=True)
+        await env.t.gate_confirm(6, now=T0 + 10)                                    # 6 условий не видел
+        never = await env.t.gate_missing(6, fresh=True)
+        return early, late, never
+    early, late, never = run(go())
+    assert len(early) == 1 and late == [] and len(never) == 1
+
+
+def test_admin_gate_bot_with_token(env, admin_mod):
+    adm = admin_mod.Admin(SimpleNamespace(db=env.db), None, lambda: [1], None, env.t)
+    out, deleted = [], []
+
+    async def api(token, method, params):
+        assert method == "getMe"
+        return {"ok": True, "result": {"username": "Partner_Bot" if token.startswith("111") else "evil_bot"}}
+    env.t.bot_api = api
+
+    class M:
+        def __init__(self, text):
+            self.text, self.photo = text, None
+            self.from_user = SimpleNamespace(id=1)
+
+        async def answer(self, text, **kw):
+            out.append(text)
+
+        async def delete(self):
+            deleted.append(self.text)
+
+    class CQ_:
+        def __init__(self, data):
+            self.data, self.from_user, self.message = data, SimpleNamespace(id=1), M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    good = "111111:" + "A" * 35
+    bad = "222222:" + "B" * 35
+
+    async def go():
+        await env.t.load()
+        await adm.on_tk_button(CQ_("tk:gate:bot"), "tk:gate:bot")
+        await adm.on_input(M("https://t.me/partner_bot?start=zv"))
+        await adm.on_input(M(bad))                              # токен чужого бота
+        await adm.on_input(M(good))
+        await adm.on_tk_button(CQ_("tk:gate:bot"), "tk:gate:bot")
+        await adm.on_input(M("@stranger_bot"))
+        await adm.on_input(M("-"))
+        screen = await adm.screen_gate_admin()
+        return env.t.cfg["gate"], screen
+    gate, screen = run(go())
+    assert [(g["key"], g["url"], g["token"]) for g in gate] == [
+        ("bot:partner_bot", "https://t.me/partner_bot?start=zv", good), ("bot:stranger_bot", "https://t.me/stranger_bot",
+                                                                        None)]
+    assert deleted == [bad, good] and any("другого бота" in t for t in out)
+    assert "🔐 проверка по токену" in screen[0] and "по нажатию" in screen[0] and "AAAA" not in screen[0]
