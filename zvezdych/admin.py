@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import drops as dr
 from . import giveaways as gw
+from . import botcheck
 from . import broadcast as bc
 from . import media
 from . import tasks as tk
@@ -579,18 +580,62 @@ class Admin:
         d = self.rdrafts.get(uid)
         if not d:
             return await self.screen_raffles()
-        lines = ["📢 <b>Обязательная подписка</b>", "",
-                 "Участвовать смогут только подписчики этих каналов (проверяется при нажатии и ещё раз при итогах). "
-                 "Бот должен быть админом в каждом канале — иначе он не видит подписчиков.", ""]
-        lines += [f"• {esc(c.get('title'))}" + (f" (@{esc(c['username'])})" if c.get("username") else "")
-                  for c in d["required"]] or ["пока никаких"]
-        rows = [[b(f"🗑 {c.get('title') or c.get('username')}", f"rf:subdel:{i}")] for i, c in enumerate(d["required"])]
+        lines = ["📢 <b>Условия участия</b>", "",
+                 "📢 Канал — участвовать смогут только подписчики (проверяется при нажатии и ещё раз при итогах). "
+                 "Бот должен быть админом в каждом канале — иначе он не видит подписчиков.",
+                 "🤖 Бот — нужно запустить бота. С токеном твоего бота проверка настоящая, без токена — по кнопке "
+                 "«Я выполнил» (не раньше чем через 8 секунд).", ""]
+
+        def line(c):
+            if c.get("kind") == "bot":
+                return f"• 🤖 {esc(c['title'])} · " + ("🔐 проверка по токену" if c.get("token") else "по нажатию")
+            return f"• 📢 {esc(c.get('title'))}" + (f" (@{esc(c['username'])})" if c.get("username") else "")
+        lines += [line(c) for c in d["required"]] or ["пока никаких"]
+        rows = [[b(("🗑 🤖 " if c.get("kind") == "bot" else "🗑 ") + (c.get("title") or c.get("username")),
+                   f"rf:subdel:{i}")] for i, c in enumerate(d["required"])]
         if d["chat"] and d["chat"].get("type") == "channel" and all(c["id"] != d["chat"]["id"] for c in d["required"]):
             rows.append([b("➕ Канал публикации", "rf:subself")])
         if len(d["required"]) < 10:
-            rows.append([b("➕ Добавить канал", "rf:subadd")])
+            rows.append([b("➕ Канал", "rf:subadd"), b("➕ Бот", "rf:subbot")])
         rows.append([b("← Назад", "rf:d")])
         return "\n".join(lines), kb(rows)
+
+    @staticmethod
+    def parse_bot_link(raw: str) -> dict:
+        """Ссылка на бота (можно с ?start=…) или @имя_bot -> условие «запустить бота» (без токена)."""
+        m = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})(\?start=[\w-]{1,64})?/?|"
+                         r"@([A-Za-z][A-Za-z0-9_]{3,31})", raw)
+        name = (m.group(1) or m.group(3)) if m else None
+        if not name or not name.lower().endswith("bot"):
+            raise ApiError("invalid", "Нужна ссылка на бота: https://t.me/имя_bot?start=… или @имя_bot")
+        url = f"https://t.me/{name}" + ((m.group(2) or "") if m.group(1) else "")
+        key = f"bot:{name.lower()}"
+        return {"kind": "bot", "id": key, "key": key, "title": "@" + name, "username": name, "url": url, "token": None}
+
+    async def bot_token(self, message: Message, raw: str, username: str) -> str | None:
+        """Токен бота-партнёра для настоящей проверки: «-» - без токена. Сообщение с токеном удаляем."""
+        if raw in ("-", "—"):
+            return None
+        try:
+            await message.delete()          # токен не оставляем в переписке
+        except Exception:  # noqa: BLE001
+            pass
+        if not re.fullmatch(r"\d{5,15}:[\w-]{30,60}", raw):
+            raise ApiError("invalid", "Это не похоже на токен бота (вида 123456:AAH…). Пришли токен или «-»")
+        api = (self.t.bot_api if self.t else None) or (self.r.bot_api if self.r else None)
+        try:
+            me = await botcheck.call(raw, "getMe", {}, api)
+        except Exception:  # noqa: BLE001
+            me = {}
+        if not me.get("ok"):
+            raise ApiError("invalid", "Telegram не принял этот токен — проверь его у @BotFather")
+        if str(me["result"].get("username", "")).lower() != username.lower():
+            raise ApiError("invalid", f"Это токен другого бота (@{me['result'].get('username')}), а нужен @{username}")
+        return raw
+
+    TOKEN_PROMPT = ("Если это <b>твой</b> бот — пришли его токен от @BotFather: тогда я буду проверять, что человек его "
+                    "действительно запустил (сообщение с токеном сразу удалю). Если бот чужой — пришли «-», засчитаю по "
+                    "кнопке «Я выполнил» (не раньше чем через 8 секунд).\n/cancel — отмена.")
 
     async def resolve_chat(self, message: Message, need_admin: bool) -> dict:
         """Канал/чат из пересланного сообщения, @username, ссылки t.me/... или id -> {id, title, username, type, url}."""
@@ -679,6 +724,12 @@ class Admin:
             await cq.message.answer("📍 Публикуем в привязанном чате.")
             text, markup = await self.screen_rdraft(uid)
             await cq.message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+            return None
+        if data == "rf:subbot":
+            self.wait[uid] = ("rf_subbot",)
+            await cq.message.answer("Пришли ссылку на бота, которого нужно запустить для участия — можно с "
+                                    "реф-параметром, например <code>https://t.me/partner_bot?start=zv</code> (или "
+                                    "@partner_bot). /cancel — отмена.", parse_mode="HTML", disable_web_page_preview=True)
             return None
         if data == "rf:n" and (d.get("prize_kind") == "nft" or (d.get("prize_kind") == "custom"
                                                                  and len(d.get("items") or []) > 1)):
@@ -827,6 +878,25 @@ class Admin:
                 d["button"] = raw
             elif kind == "rf_chat":
                 d["chat"] = await self.resolve_chat(message, need_admin=False)
+            elif kind == "rf_subbot":
+                item = self.parse_bot_link(raw)
+                d["_bot"] = item
+                self.wait[uid] = ("rf_subtoken",)
+                await message.answer(f"Бот: {esc(item['title'])}.\n\n" + self.TOKEN_PROMPT, parse_mode="HTML")
+                return None
+            elif kind == "rf_subtoken":
+                item = d.pop("_bot", None)
+                if item is None:
+                    self.wait.pop(uid, None)
+                    return await self.screen_rsubs(uid)
+                try:
+                    item["token"] = await self.bot_token(message, raw, item["username"])
+                except ApiError:
+                    d["_bot"] = item
+                    raise
+                d["required"] = [x for x in d["required"] if x.get("id") != item["id"]] + [item]
+                self.wait.pop(uid, None)
+                return await self.screen_rsubs(uid)
             elif kind == "rf_sub":
                 c = await self.resolve_chat(message, need_admin=True)
                 if all(x["id"] != c["id"] for x in d["required"]):
@@ -1133,46 +1203,20 @@ class Admin:
                                  + "\n/cancel — отмена.", parse_mode="HTML", disable_web_page_preview=True)
             return None
         elif kind == "tk_gatebot":
-            m = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})(\?start=[\w-]{1,64})?/?|"
-                             r"@([A-Za-z][A-Za-z0-9_]{3,31})", raw)
-            name = (m.group(1) or m.group(3)) if m else None
-            if not name or not name.lower().endswith("bot"):
-                raise ApiError("invalid", "Нужна ссылка на бота: https://t.me/имя_bot?start=… или @имя_bot")
-            url = f"https://t.me/{name}" + ((m.group(2) or "") if m.group(1) else "")
-            key = f"bot:{name.lower()}"
+            item = self.parse_bot_link(raw)
             gate = self.t.cfg.get("gate") or []
-            if len([x for x in gate if x["id"] != key]) >= 10:
+            if len([x for x in gate if x["id"] != item["id"]]) >= 10:
                 raise ApiError("invalid", "Не больше 10 условий")
-            self.tdrafts[uid] = {"gate": {"kind": "bot", "id": key, "key": key, "title": "@" + name, "username": name,
-                                          "url": url, "token": None}}
+            self.tdrafts[uid] = {"gate": item}
             self.wait[uid] = ("tk_gatetoken",)
-            await message.answer(f"Бот: @{esc(name)}.\n\nЕсли это <b>твой</b> бот — пришли его токен от @BotFather: "
-                                 "тогда я буду проверять, что человек его действительно запустил (сообщение с токеном "
-                                 "сразу удалю). Если бот чужой — пришли «-», засчитаю по кнопке «Я выполнил».\n"
-                                 "/cancel — отмена.", parse_mode="HTML")
+            await message.answer(f"Бот: {esc(item['title'])}.\n\n" + self.TOKEN_PROMPT, parse_mode="HTML")
             return None
         elif kind == "tk_gatetoken":
             ch = (self.tdrafts.get(uid) or {}).get("gate")
             if not ch:
                 self.wait.pop(uid, None)
                 return await self.screen_gate_admin()
-            if raw not in ("-", "—"):
-                try:
-                    await message.delete()          # токен не оставляем в переписке
-                except Exception:  # noqa: BLE001
-                    pass
-                if not re.fullmatch(r"\d{5,15}:[\w-]{30,60}", raw):
-                    raise ApiError("invalid", "Это не похоже на токен бота (вида 123456:AAH…). Пришли токен или «-»")
-                try:
-                    me = await self.t.call_bot_api(raw, "getMe", {})
-                except Exception:  # noqa: BLE001
-                    me = {}
-                if not me.get("ok"):
-                    raise ApiError("invalid", "Telegram не принял этот токен — проверь его у @BotFather")
-                if str(me["result"].get("username", "")).lower() != ch["username"].lower():
-                    raise ApiError("invalid", f"Это токен другого бота (@{me['result'].get('username')}), а нужен "
-                                              f"@{ch['username']}")
-                ch["token"] = raw
+            ch["token"] = await self.bot_token(message, raw, ch["username"])
             gate = [x for x in self.t.cfg.get("gate") or [] if x["id"] != ch["id"]] + [ch]
             await self.t.save_cfg(gate=gate)
             self.t.gate_ok.clear()

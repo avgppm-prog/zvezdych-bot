@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 import asyncio
 
+from . import botcheck
 from . import giveaways as gw
 from .errors import ApiError
 from .gifter import SendError, gifter
@@ -173,29 +174,12 @@ class Tasks:
     # ---------- обязательная подписка ----------
 
     async def call_bot_api(self, token: str, method: str, params: dict) -> dict:
-        """Запрос к Bot API другого бота (бота-партнёра владельца) - чтобы проверить, запускал ли его человек."""
-        if self.bot_api is not None:
-            return await self.bot_api(token, method, params)
-        import aiohttp
-
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-            async with s.post(f"https://api.telegram.org/bot{token}/{method}", data=params) as r:
-                return await r.json(content_type=None)
+        """Запрос к Bot API другого бота (бота-партнёра владельца)."""
+        return await botcheck.call(token, method, params, self.bot_api)
 
     async def started_bot(self, token: str, uid: int) -> bool | None:
         """Запускал ли человек бота с этим токеном: True / False / None - не удалось узнать."""
-        try:
-            res = await self.call_bot_api(token, "getChat", {"chat_id": uid})
-        except Exception as e:  # noqa: BLE001
-            log.warning("gate bot check: %s", type(e).__name__)
-            return None
-        if res.get("ok"):
-            return True
-        desc = str(res.get("description", "")).lower()
-        if "chat not found" in desc or "user not found" in desc or "blocked" in desc:
-            return False
-        log.warning("gate bot check: %s", desc[:100])
-        return None
+        return await botcheck.started_bot(token, uid, self.bot_api)
 
     async def gate_missing(self, uid: int, fresh: bool = False) -> list[dict]:
         """Условия обязательной подписки, которые человек не выполнил. Владельцев не проверяем.
@@ -810,10 +794,10 @@ class Tasks:
                                             disable_web_page_preview=True)
         await cq.answer(note, show_alert=alert)
 
-    async def send_home(self, message) -> None:
-        missing = await self.gate_missing(message.from_user.id)
-        text, kb = self.gate_screen(missing, message.from_user.id) if missing else \
-            await self.screen_home(message.from_user)
+    async def send_home(self, message, user=None) -> None:
+        user = user or message.from_user
+        missing = await self.gate_missing(user.id)
+        text, kb = self.gate_screen(missing, user.id) if missing else await self.screen_home(user)
         await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
     def router(self, is_owner):

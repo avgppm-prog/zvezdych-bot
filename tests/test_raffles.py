@@ -406,8 +406,8 @@ def test_button_opens_bot_and_join_in_dm(env):
 
     async def go():
         r = await env.r.publish(draft(), 1)
-        a = await env.r.join_text(r["id"], user(3))
-        b = await env.r.join_text(r["id"], user(3))
+        a = (await env.r.join_text(r["id"], user(3)))[0]
+        b = (await env.r.join_text(r["id"], user(3)))[0]
         await env.r.flush_counts()
         return r, a, b
     r, a, b = run(go())
@@ -415,3 +415,122 @@ def test_button_opens_bot_and_join_in_dm(env):
     assert kb == [[{"text": "🎉 Участвовать (0)", "url": f"https://t.me/zvezdych_bot?start=rf{r['id']}"}]]
     assert "Ты участвуешь в розыгрыше" in a and "https://t.me/zv/" in a and "уже участвуешь" in b
     assert env.bot.markups[-1]["inline_keyboard"][0][0]["text"] == "🎉 Участвовать (1)"
+
+
+def test_raffle_bot_conditions(env):
+    started = {2}
+
+    async def api(token, method, params):
+        if params["chat_id"] in started:
+            return {"ok": True, "result": {}}
+        return {"ok": False, "description": "Bad Request: chat not found"}
+    env.r.bot_api = api
+    mine = {"kind": "bot", "id": "bot:my_bot", "key": "bot:my_bot", "title": "@my_bot", "username": "my_bot",
+            "url": "https://t.me/my_bot?start=rf", "token": "1:TOKEN"}
+    other = {"kind": "bot", "id": "bot:other_bot", "key": "bot:other_bot", "title": "@other_bot",
+             "username": "other_bot", "url": "https://t.me/other_bot", "token": None}
+    chan = {"id": -1002, "title": "Спонсор", "username": "sponsor"}
+
+    async def go():
+        env.bot.members[(-1002, 1)] = env.bot.members[(-1002, 2)] = "member"
+        r = await env.r.publish(draft(required=[chan, mine, other]), 1)
+        rid = r["id"]
+        text1, kb1 = await env.r.join_text(rid, user(1))              # не запускал ни одного бота
+        env.r.seen[(rid, 2)] = NOW
+        await env.r.confirm(rid, 2, now=NOW + 3)                      # слишком быстро
+        early = await env.r.join_text(rid, user(2))
+        await env.r.confirm(rid, 2, now=NOW + 9)
+        ok = await env.r.join_text(rid, user(2))
+        return rid, text1, kb1, early, ok, await env.r.get(rid)
+    rid, text1, kb1, early, ok, r2 = run(go())
+    assert "Запусти бота @my_bot" in text1 and "Запусти бота @other_bot" in text1 and "Спонсор" not in text1
+    rows = kb1["inline_keyboard"]
+    assert rows[0][0] == {"text": "🤖 @my_bot", "url": "https://t.me/my_bot?start=rf"}
+    assert rows[-1][0] == {"text": "✅ Я выполнил", "callback_data": f"rc:{rid}"}
+    assert early[1] is not None and "@other_bot" in early[0] and "@my_bot" not in early[0]   # свой бот уже запущен
+    assert ok[1] is None and "Ты участвуешь" in ok[0] and r2["members_n"] == 1
+    assert "TOKEN" not in text1
+
+
+def test_raffle_bot_recheck_at_draw(env):
+    started = {1, 2}
+
+    async def api(token, method, params):
+        return {"ok": params["chat_id"] in started, "description": "Forbidden: bot was blocked by the user"}
+    env.r.bot_api = api
+    mine = {"kind": "bot", "id": "bot:my_bot", "key": "bot:my_bot", "title": "@my_bot", "username": "my_bot",
+            "url": "https://t.me/my_bot", "token": "1:T"}
+
+    async def go():
+        r = await env.r.publish(draft(winners=2, required=[mine]), 1)
+        for i in (1, 2):
+            await env.r.join(r["id"], user(i))
+        started.discard(2)                                           # заблокировал бота партнёра до итогов
+        await env.r.draw(r["id"])
+        await settle(env)
+    run(go())
+    assert env.g.sent == [1]
+
+
+def test_admin_raffle_bot_condition(env, monkeypatch):
+    import importlib
+
+    class Any_:
+        def __getattr__(self, name):
+            return Any_()
+
+        def __call__(self, *a, **k):
+            return Any_()
+
+        def __eq__(self, other):
+            return Any_()
+    ag = types.ModuleType("aiogram")
+    ag.F, ag.Router = Any_(), Any_
+    flt = types.ModuleType("aiogram.filters")
+    flt.Command = flt.CommandStart = Any_
+    tp = sys.modules["aiogram.types"]
+    tp.CallbackQuery = tp.Message = object
+    monkeypatch.setitem(sys.modules, "aiogram", ag)
+    monkeypatch.setitem(sys.modules, "aiogram.filters", flt)
+    monkeypatch.delitem(sys.modules, "zvezdych.admin", raising=False)
+    admin_mod = importlib.import_module("zvezdych.admin")
+
+    async def api(token, method, params):
+        return {"ok": True, "result": {"username": "my_bot"}}
+    env.r.bot_api = api
+    adm = admin_mod.Admin(SimpleNamespace(db=env.db), None, lambda: [1], env.r, None)
+    deleted = []
+
+    class M:
+        def __init__(self, text):
+            self.text, self.photo = text, None
+            self.from_user = SimpleNamespace(id=1)
+
+        async def answer(self, text, **kw):
+            pass
+
+        async def delete(self):
+            deleted.append(self.text)
+
+    class CQ_:
+        def __init__(self, data):
+            self.data, self.from_user, self.message = data, SimpleNamespace(id=1), M("")
+
+        async def answer(self, *a, **k):
+            pass
+
+    token = "123456:" + "Z" * 35
+
+    async def go():
+        adm.rdrafts[1] = draft()
+        await adm.on_rf_button(CQ_("rf:subbot"), "rf:subbot")
+        await adm.on_input(M("https://t.me/my_bot?start=raffle"))
+        await adm.on_input(M(token))
+        await adm.on_rf_button(CQ_("rf:subbot"), "rf:subbot")
+        await adm.on_input(M("@other_bot"))
+        await adm.on_input(M("-"))
+        return adm.rdrafts[1]["required"], await adm.screen_rsubs(1)
+    req, screen = run(go())
+    assert [(c["key"], c["url"], c["token"]) for c in req] == [
+        ("bot:my_bot", "https://t.me/my_bot?start=raffle", token), ("bot:other_bot", "https://t.me/other_bot", None)]
+    assert deleted == [token] and "🔐 проверка по токену" in screen[0] and "ZZZZ" not in screen[0]

@@ -23,6 +23,7 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import botcheck
 from . import drops as dr
 from . import giveaways as gw
 from . import media
@@ -155,7 +156,9 @@ class Raffles:
         self.notifier = notifier
         self.dirty: set[int] = set()             # у каких постов обновить счётчик на кнопке
         self.username: str | None = None         # @username бота: кнопка ведёт в бота через /start rf<id>
-        self.after_join = None                   # async f(message) - что показать после участия (меню заданий)
+        self.after_join = None                   # async f(message, user) - что показать после участия (меню заданий)
+        self.bot_api = None                      # подмена Bot API ботов-партнёров в тестах
+        self.seen: dict[tuple[int, int], float] = {}   # (розыгрыш, человек) -> когда показали условия
         self.drawing: set[int] = set()
         giveaways.hooks.append(self.on_delivered)
 
@@ -310,9 +313,19 @@ class Raffles:
     # ---------- участие ----------
 
     async def subscribed(self, r: dict, user_id: int) -> list[dict]:
-        """Каналы, на которые человек НЕ подписан (пусто - всё в порядке)."""
+        """Условия, которые человек НЕ выполнил (пусто - всё в порядке): каналы - подписка; боты - запуск
+        (с токеном бота - настоящая проверка, без токена - засчитано по «Я выполнил»)."""
         missing = []
         for ch in json.loads(r.get("required") or "[]"):
+            if ch.get("kind") == "bot":
+                if ch.get("token"):
+                    ok = await botcheck.started_bot(ch["token"], user_id, self.bot_api) is not False
+                else:
+                    ok = bool(await self.db.one("SELECT 1 FROM gate_done WHERE user_id = ? AND item = ?",
+                                                (user_id, f"rf{r['id']}:{ch['key']}")))
+                if not ok:
+                    missing.append(ch)
+                continue
             try:
                 m = await self.bot.get_chat_member(ch["id"], user_id)
                 status = getattr(m.status, "value", m.status)
@@ -337,7 +350,7 @@ class Raffles:
         if missing:
             names = ", ".join(("@" + c["username"]) if c.get("username") else (c.get("title") or "канал")
                               for c in missing)
-            return f"Чтобы участвовать, подпишись: {names} — и нажми кнопку под постом ещё раз"
+            return f"Чтобы участвовать, подпишись или запусти: {names} — и нажми кнопку под постом ещё раз"
         name = " ".join(x for x in [user.first_name, getattr(user, "last_name", None)] if x) or None
         cur = await self.db.run("INSERT OR IGNORE INTO raffle_members(raffle_id, user_id, username, name, joined_at) "
                                 "VALUES (?, ?, ?, ?, ?)", (rid, user.id, user.username, name, int(time.time())))
@@ -636,17 +649,53 @@ class Raffles:
                 log.exception("raffles tick")
             await asyncio.sleep(15)
 
-    async def join_text(self, rid: int, user) -> str:
-        """Ответ в личке на /start rf<id>."""
+    async def confirm(self, rid: int, uid: int, now: float | None = None) -> None:
+        """«Я выполнил»: боты без проверки засчитываем, если условия показали хотя бы 8 секунд назад."""
+        now = time.time() if now is None else now
+        seen = self.seen.get((rid, uid))
         r = await self.get(rid)
+        if not r or seen is None or now - seen < 8:
+            return
+        for ch in json.loads(r.get("required") or "[]"):
+            if ch.get("kind") == "bot" and not ch.get("token"):
+                await self.db.run("INSERT OR IGNORE INTO gate_done(user_id, item, at) VALUES (?, ?, ?)",
+                                  (uid, f"rf{rid}:{ch['key']}", int(now)))
+
+    def conditions(self, rid: int, uid: int, missing: list[dict], now: float | None = None):
+        """Что сделать, чтобы участвовать: кнопки каналов/ботов и «Я выполнил»."""
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        self.seen.setdefault((rid, uid), time.time() if now is None else now)
+        lines = []
+        rows = []
+        for c in missing:
+            bot = c.get("kind") == "bot"
+            title = c.get("title") or ("@" + c["username"] if c.get("username") else "канал")
+            lines.append(("🤖 Запусти бота " if bot else "📢 Подпишись на ") + esc(title))
+            url = c.get("url") or (f"https://t.me/{c['username']}" if c.get("username") else "")
+            if url:
+                rows.append([InlineKeyboardButton(text=("🤖 " if bot else "📢 ") + title, url=url)])
+        rows.append([InlineKeyboardButton(text="✅ Я выполнил", callback_data=f"rc:{rid}")])
+        text = "🎲 <b>Чтобы участвовать в розыгрыше:</b>\n\n" + "\n".join(lines) + "\n\nПотом нажми «✅ Я выполнил»."
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def join_text(self, rid: int, user) -> tuple[str, object]:
+        """Ответ в личке на /start rf<id>: (текст, кнопки или None)."""
+        r = await self.get(rid)
+        if r and r["status"] == "active" and not getattr(user, "is_bot", False) and not await self.db.one(
+                "SELECT 1 FROM raffle_members WHERE raffle_id = ? AND user_id = ?", (rid, user.id)):
+            missing = await self.subscribed(r, user.id)
+            if missing:
+                return self.conditions(rid, user.id, missing)
         text = await self.join(rid, user)
         if r and text.startswith("🎉"):
+            self.seen.pop((rid, user.id), None)
             link = post_link(r["chat_id"], r["chat_username"], r["message_id"])
             text = "🎉 <b>Ты участвуешь в розыгрыше!</b>\n\nИтоги — " + esc(when_text(r["ends_at"])) + \
                 (f'. <a href="{esc(link)}">Пост розыгрыша</a>' if link else "") + "\nУдачи! 🍀"
         else:
             text = esc(text)
-        return text
+        return text, None
 
     def router(self):
         from aiogram import F, Router
@@ -657,15 +706,40 @@ class Raffles:
 
         @r.message(CommandStart(deep_link=True, magic=F.args.regexp(r"^rf\d+$")), F.chat.type == "private")
         async def start_join(message: Message, command) -> None:
+            markup = None
             try:
-                text = await self.join_text(int(command.args[2:]), message.from_user)
+                text, markup = await self.join_text(int(command.args[2:]), message.from_user)
             except Exception:  # noqa: BLE001
                 log.exception("raffle join")
                 text = "Что-то пошло не так, нажми кнопку под постом ещё раз"
-            await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
-            if self.after_join is not None:
+            await message.answer(text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup)
+            if markup is None and self.after_join is not None:
                 try:
-                    await self.after_join(message)
+                    await self.after_join(message, message.from_user)
+                except Exception:  # noqa: BLE001
+                    log.exception("after join")
+
+        @r.callback_query(F.data.startswith("rc:"))
+        async def conditions_done(cq: CallbackQuery) -> None:
+            rid = int(cq.data[3:])
+            markup = None
+            try:
+                await self.confirm(rid, cq.from_user.id)
+                text, markup = await self.join_text(rid, cq.from_user)
+            except Exception:  # noqa: BLE001
+                log.exception("raffle conditions")
+                text = "Что-то пошло не так, попробуй ещё раз"
+            if markup is not None:
+                await cq.answer("Условия ещё не выполнены — подпишись / запусти бота и нажми ещё раз", show_alert=True)
+                return
+            try:
+                await cq.message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
+            except Exception:  # noqa: BLE001
+                pass
+            await cq.answer()
+            if text.startswith("🎉") and self.after_join is not None:
+                try:
+                    await self.after_join(cq.message, cq.from_user)
                 except Exception:  # noqa: BLE001
                     log.exception("after join")
 

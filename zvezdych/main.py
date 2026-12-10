@@ -129,9 +129,9 @@ async def main() -> None:
     tasks.owner_ids = lambda: config.OWNER_IDS
     await tasks.load()
 
-    async def after_join(message: Message) -> None:     # после участия в розыгрыше - меню заданий
-        await tasks.touch(message.from_user)
-        await tasks.send_home(message)
+    async def after_join(message: Message, user) -> None:   # после участия в розыгрыше - меню заданий
+        await tasks.touch(user)
+        await tasks.send_home(message, user)
     raffles.after_join = after_join
     broadcasts = Broadcasts(db, bot)
     if config.CHAT and not drops._chat_id():
