@@ -199,6 +199,22 @@ CREATE TABLE IF NOT EXISTS gate_done (
     at      INTEGER NOT NULL,
     PRIMARY KEY (user_id, item)
 );
+CREATE TABLE IF NOT EXISTS posts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    INTEGER NOT NULL,
+    owner_id      INTEGER,
+    from_chat     INTEGER NOT NULL,      -- откуда копировать (личка владельца)
+    message_id    INTEGER NOT NULL,
+    chat_id       INTEGER NOT NULL,      -- канал
+    chat_title    TEXT,
+    chat_username TEXT,
+    buttons       TEXT,                  -- JSON: ряды кнопок-ссылок
+    publish_at    INTEGER,               -- NULL - сразу
+    status        TEXT NOT NULL,         -- scheduled | posting | posted | failed | cancelled
+    posted_id     INTEGER,
+    posted_at     INTEGER,
+    error         TEXT
+);
 CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
 """

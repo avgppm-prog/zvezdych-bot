@@ -19,6 +19,7 @@ from . import giveaways as gw
 from . import botcheck
 from . import broadcast as bc
 from . import media
+from . import posts as ps
 from . import tasks as tk
 from . import raffles as rf
 from .errors import ApiError
@@ -113,8 +114,10 @@ def who(row: dict) -> str:
 
 class Admin:
     def __init__(self, drops: dr.ChatDrops, giveaways: gw.Giveaways, owner_ids, raffles: "rf.Raffles" = None,
-                 tasks: "tk.Tasks" = None, broadcasts: "bc.Broadcasts" = None):
+                 tasks: "tk.Tasks" = None, broadcasts: "bc.Broadcasts" = None, posts: "ps.Posts" = None):
         self.d = drops
+        self.ps = posts
+        self.pdrafts: dict[int, dict] = {}      # черновик поста в канал
         self.bc = broadcasts
         self.bdrafts: dict[int, dict] = {}      # черновик рассылки
         self.t = tasks
@@ -170,7 +173,7 @@ class Admin:
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
             [b("🎲 Розыгрыши", "rf"), b("📋 Задания и баллы", "tk")],
             [b("📈 Пользователи и рефералы", "st"), b("📣 Рассылка", "bc")],
-            [b("🚫 Баны", "ban")],
+            [b("📰 Пост в канал", "pc"), b("🚫 Баны", "ban")],
             [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
@@ -1454,6 +1457,141 @@ class Admin:
         self.wait.pop(uid, None)
         return await self.screen_bc_draft(uid)
 
+    # ---------- посты в канал ----------
+
+    async def screen_pc(self):
+        lines = ["📰 <b>Посты в канал</b>", "",
+                 "Пришли боту сообщение — текст, фото или видео, с форматированием и премиум-эмодзи. Бот опубликует "
+                 "его в канале от своего имени с кнопками-ссылками, сразу или в назначенное время. Бот должен быть "
+                 "админом канала с правом публикации.", ""]
+        icons = {"scheduled": "⏰", "posting": "📤", "posted": "✅", "failed": "⚠️", "cancelled": "✖️"}
+        rows = []
+        for p in await self.ps.recent():
+            link = self.ps.link(p)
+            line = f"{icons.get(p['status'], '')} #{p['id']} · {esc(p['chat_title'] or p['chat_id'])}"
+            if p["status"] == "scheduled":
+                line += f" · {esc(rf.when_text(p['publish_at']))}"
+                rows.append([b(f"✖️ Отменить #{p['id']}", f"pc:cancel:{p['id']}")])
+            elif p["status"] == "posted":
+                line += f" · {when(p['posted_at'])}" + (f' · <a href="{esc(link)}">пост</a>' if link else "")
+            elif p.get("error"):
+                line += f" · {esc(p['error'])}"
+            lines.append(line)
+        rows += [[b("➕ Новый пост", "pc:new")], [b("🔄 Обновить", "pc"), b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def screen_pc_draft(self, uid: int):
+        d = self.pdrafts.get(uid)
+        if not d:
+            return await self.screen_pc()
+        ch = d.get("chat")
+        when_ = esc(rf.when_text(d["publish_at"])) if d.get("publish_at") else "сразу"
+        text = ("📰 <b>Новый пост в канал</b>\n\nСообщение — то, что ты прислал выше («👁 Предпросмотр» покажет, как "
+                f"оно выйдет).\n\nКанал: " + (f"<b>{esc(ch['title'])}</b>" if ch else "⚠️ не выбран")
+                + f"\nКнопки:\n{esc(ps.buttons_text(d['buttons']))}\nКогда: <b>{when_}</b>\n\n"
+                "⚠️ Не удаляй исходное сообщение, пока пост не вышел.")
+        rows = [[b("📍 Канал", "pc:where"), b("🔘 Кнопки", "pc:btn")],
+                [b("⏰ Время", "pc:when")] + ([b("⚡ Сразу", "pc:now")] if d.get("publish_at") else []),
+                [b("👁 Предпросмотр", "pc:prev")],
+                [b("⏰ Запланировать" if d.get("publish_at") else "✅ Опубликовать", "pc:go"), b("✖️ Отмена", "pc:x")]]
+        return text, kb(rows)
+
+    async def on_pc_button(self, cq: CallbackQuery, data: str):
+        uid = cq.from_user.id
+        d = self.pdrafts.get(uid)
+        if data == "pc":
+            return await self.screen_pc()
+        if data.startswith("pc:cancel:"):
+            ok = await self.ps.cancel(int(data[10:]))
+            await cq.answer("Отменено" if ok else "Уже не запланирован")
+            return await self.screen_pc()
+        if data == "pc:new":
+            self.wait[uid] = ("pc_msg",)
+            await cq.message.answer("Пришли пост — ровно так, как он должен выйти в канале: текст, фото или видео с "
+                                    "подписью, форматирование, премиум-эмодзи. Кнопки добавим дальше. /cancel — отмена.")
+            return None
+        if d is None:
+            await cq.answer("Черновик устарел — начни заново", show_alert=True)
+            return await self.screen_pc()
+        if data == "pc:d":
+            return await self.screen_pc_draft(uid)
+        if data == "pc:where":
+            self.wait[uid] = ("pc_chan",)
+            known = await self.ps.channels()
+            markup = kb([[b(f"📍 {c['title']}", f"pc:ch:{i}")] for i, c in enumerate(known)]) if known else None
+            await cq.message.answer("В какой канал? Пришли @username, ссылку t.me/... или перешли сообщение из канала"
+                                    + (" — или выбери из недавних" if known else "")
+                                    + ". Бот должен быть админом с правом публикации. /cancel — отмена.",
+                                    reply_markup=markup)
+            return None
+        if data.startswith("pc:ch:"):
+            known = await self.ps.channels()
+            i = int(data[6:])
+            if 0 <= i < len(known):
+                d["chat"] = known[i]
+                self.wait.pop(uid, None)
+            return await self.screen_pc_draft(uid)
+        if data == "pc:btn":
+            self.wait[uid] = ("pc_btn",)
+            await cq.message.answer("Кнопки под постом — по строке на ряд, «Текст | ссылка». Несколько кнопок в одном "
+                                    "ряду — через «&&». Например:\n<code>🎁 Забрать подарок | https://t.me/zvezdych_bot"
+                                    "?start=go\n📢 Канал | https://t.me/zvezd && 💬 Чат | https://t.me/zvezd_chat</code>"
+                                    "\n«-» — без кнопок. /cancel — отмена.", parse_mode="HTML",
+                                    disable_web_page_preview=True)
+            return None
+        if data == "pc:when":
+            self.wait[uid] = ("pc_when",)
+            await cq.message.answer("Когда опубликовать (МСК)? Например: 18:00, 12.12 18:00, через 2ч. «-» — сразу. "
+                                    "/cancel — отмена.")
+            return None
+        if data == "pc:now":
+            d["publish_at"] = None
+        elif data == "pc:prev":
+            try:
+                await self.ps.preview(cq.message.chat.id, d)
+            except Exception as e:  # noqa: BLE001
+                await cq.message.answer(f"Не получилось показать: {esc(e)}")
+            return None
+        elif data == "pc:go":
+            if not d.get("chat"):
+                await cq.answer("Сначала выбери канал", show_alert=True)
+                return None
+            p = await self.ps.create(d, uid)
+            self.pdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            if p["status"] == "posted":
+                await cq.answer("✅ Пост опубликован!", show_alert=True)
+            else:
+                await cq.answer(f"⏰ Пост запланирован на {rf.when_text(p['publish_at'])}", show_alert=True)
+            return await self.screen_pc()
+        elif data == "pc:x":
+            self.pdrafts.pop(uid, None)
+            self.wait.pop(uid, None)
+            return await self.screen_pc()
+        return await self.screen_pc_draft(uid)
+
+    async def on_pc_input(self, message: Message, kind: str):
+        uid = message.from_user.id
+        raw = (message.text or "").strip()
+        if kind == "pc_msg":
+            known = await self.ps.channels()
+            self.pdrafts[uid] = {"from_chat": message.chat.id, "message_id": message.message_id,
+                                 "chat": known[0] if known else None, "buttons": [], "publish_at": None}
+        else:
+            d = self.pdrafts.get(uid)
+            if d is None:
+                self.wait.pop(uid, None)
+                return await self.screen_pc()
+            if kind == "pc_chan":
+                c = await self.resolve_chat(message, need_admin=False)
+                d["chat"] = {"id": c["id"], "title": c["title"], "username": c.get("username")}
+            elif kind == "pc_btn":
+                d["buttons"] = ps.parse_buttons(message.text or "")
+            elif kind == "pc_when":
+                d["publish_at"] = None if raw in ("-", "—", "сейчас", "сразу") else rf.parse_when(raw)
+        self.wait.pop(uid, None)
+        return await self.screen_pc_draft(uid)
+
     # ---------- баны ----------
 
     async def screen_bans(self):
@@ -1563,9 +1701,9 @@ class Admin:
             await self.show(cq, await self.screen_stats(data[3:] or "all"))
             await cq.answer()
             return
-        if data.split(":")[0] in ("ga", "rf", "tk", "bc"):
+        if data.split(":")[0] in ("ga", "rf", "tk", "bc", "pc"):
             handler = {"ga": self.on_ga_button, "rf": self.on_rf_button, "tk": self.on_tk_button,
-                       "bc": self.on_bc_button}[data.split(":")[0]]
+                       "bc": self.on_bc_button, "pc": self.on_pc_button}[data.split(":")[0]]
             screen = await handler(cq, data)
             if screen is None:
                 await cq.answer()
@@ -1684,9 +1822,9 @@ class Admin:
         if not what:
             return
         try:
-            if what[0].startswith(("rf_", "tk_", "bc_", "ban_")):
+            if what[0].startswith(("rf_", "tk_", "bc_", "ban_", "pc_")):
                 screen = await {"rf": self.on_rf_input, "tk": self.on_tk_input, "bc": self.on_bc_input,
-                                "ba": self.on_ban_input}[what[0][:2]](message, what[0])
+                                "ba": self.on_ban_input, "pc": self.on_pc_input}[what[0][:2]](message, what[0])
                 if screen:
                     await message.answer(screen[0], reply_markup=screen[1], parse_mode="HTML",
                                          disable_web_page_preview=True)
@@ -1775,6 +1913,7 @@ class Admin:
             self.rdrafts.pop(message.from_user.id, None)
             self.tdrafts.pop(message.from_user.id, None)
             self.bdrafts.pop(message.from_user.id, None)
+            self.pdrafts.pop(message.from_user.id, None)
             text, markup = await self.screen_main()
             await message.answer("Отменил.")
             await message.answer(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
