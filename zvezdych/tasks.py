@@ -44,7 +44,8 @@ UNIT = "✨"
 KINDS = {"channel": "📢", "bot": "🤖", "link": "🔗", "photo": "📸"}
 VISIT_SECONDS = 8
 MAX_PROOF_PHOTOS = 10
-PROOF_SETTLE = 1.5                     # альбом приходит пачкой сообщений - ждём, пока все придут                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
+PROOF_SETTLE = 1.5
+REJECT_REASONS = ["Не видно ника", "Не по условию задания", "Фото не подходит / нечитаемо"]                     # альбом приходит пачкой сообщений - ждём, пока все придут                      # бот/ссылка: «Проверить» не раньше чем через столько секунд
 MEMBER_OK = ("creator", "administrator", "member")
 
 
@@ -122,6 +123,8 @@ class Tasks:
         self.wait_proof: dict[int, int] = {}     # кто сейчас присылает фото: user -> task
         self.proof_files: dict[int, list[str]] = {}   # собранные фото: user -> file_id
         self.proof_timer: dict[int, asyncio.Task] = {}
+        # владелец пишет причину отказа: owner -> (proof, chat, message_id сообщения с кнопками, фото ли, текст)
+        self.reject_wait: dict[int, tuple] = {}
         self.banned: set[int] = set()            # забаненные владельцем
         self.ban_told: dict[int, float] = {}     # когда забаненному последний раз ответили (не спамим)
         self.gate_ok: dict[int, float] = {}
@@ -452,11 +455,13 @@ class Tasks:
         if t and not t.done():
             t.cancel()
 
-    async def review(self, pid: int, approve: bool, by: int) -> str:
-        """Решение владельца по фото. Возвращает текст для владельца."""
+    async def review(self, pid: int, approve: bool, by: int, reason: str | None = None) -> str:
+        """Решение владельца по фото. reason - причина отказа (её увидит человек). Возвращает текст для владельца."""
+        reason = (reason or "").strip()[:300] or None
         async with self.db.tx() as tx:
-            cur = await tx.run("UPDATE proofs SET status = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ? AND "
-                               "status = 'pending'", ("approved" if approve else "rejected", by, int(time.time()), pid))
+            cur = await tx.run("UPDATE proofs SET status = ?, reviewed_by = ?, reviewed_at = ?, reason = ? WHERE id = ? "
+                               "AND status = 'pending'", ("approved" if approve else "rejected", by, int(time.time()),
+                                                         None if approve else reason, pid))
             if not cur.rowcount:
                 p = await tx.one("SELECT status FROM proofs WHERE id = ?", (pid,))
                 return {"approved": "Уже принято", "rejected": "Уже отклонено"}.get((p or {}).get("status"),
@@ -468,9 +473,84 @@ class Tasks:
                 await self._send(p["user_id"], f"✅ Фото к заданию «{esc(t['title'])}» принято — тебе "
                                                f"+{pts(t['reward'])}!")
             return "✅ Принято"
-        await self._send(p["user_id"], f"❌ Фото к заданию «{esc((t or {}).get('title', ''))}» не приняли. "
-                                       "Проверь, что всё сделано по условию, и пришли новое фото в /tasks.")
-        return "❌ Отклонено"
+        await self._send(p["user_id"], f"❌ Фото к заданию «{esc((t or {}).get('title', ''))}» не приняли."
+                         + (f"\n<b>Причина:</b> {esc(reason)}" if reason else "")
+                         + "\n\nИсправь и пришли новое фото в /tasks.")
+        return "❌ Отклонено" + (f": {reason}" if reason else "")
+
+    async def on_review(self, cq) -> None:
+        """Кнопки на фото-проверке: принять / отклонить (с причиной) / отклонить и забанить."""
+        parts = cq.data.split(":")
+        act, pid = parts[1], parts[2]
+        if act == "r":          # отказ: сначала спросим причину
+            photo = bool(getattr(cq.message, "photo", None))
+            self.reject_wait[cq.from_user.id] = (int(pid), cq.message.chat.id, cq.message.message_id, photo,
+                                                 (cq.message.caption if photo else cq.message.text) or "")
+            kb = self._kb([[{"text": t, "callback_data": f"pr:rq:{pid}:{i}"}] for i, t in enumerate(REJECT_REASONS)]
+                          + [[{"text": "Без причины", "callback_data": f"pr:rq:{pid}:-1"}]])
+            await cq.message.answer(f"❌ Причина отказа по фото #{pid}? Напиши своими словами или выбери. "
+                                    "/cancel — не отклонять.", reply_markup=kb)
+            await cq.answer()
+            return
+        if act == "rq":         # готовая причина или без причины
+            i = int(parts[3])
+            w = self.reject_wait.pop(cq.from_user.id, None)
+            res = await self.review(int(pid), False, cq.from_user.id, REJECT_REASONS[i] if i >= 0 else None)
+            await self._mark_proof(w if w and w[0] == int(pid) else None, res)
+            try:
+                await cq.message.edit_text(f"{esc(res)} (фото #{pid})", reply_markup=None)
+            except Exception:  # noqa: BLE001
+                pass
+            await cq.answer(res[:200])
+            return
+        if act == "b":
+            p = await self.db.one("SELECT user_id FROM proofs WHERE id = ?", (int(pid),))
+            await self.review(int(pid), False, cq.from_user.id)
+            if p:
+                await self.ban(p["user_id"], "фото-доказательство", cq.from_user.id)
+            res = "🚫 Отклонено, пользователь забанен"
+        else:
+            res = await self.review(int(pid), act == "a", cq.from_user.id)
+        try:
+            if getattr(cq.message, "photo", None):
+                await cq.message.edit_caption(caption=esc(cq.message.caption or "") + f"\n\n<b>{esc(res)}</b>",
+                                              parse_mode="HTML", reply_markup=None)
+            else:           # несколько фото: кнопки на отдельном сообщении под альбомом
+                await cq.message.edit_text(esc(cq.message.text or "") + f"\n\n<b>{esc(res)}</b>",
+                                           parse_mode="HTML", reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
+        await cq.answer(res)
+
+    async def on_reject_text(self, message) -> None:
+        """Владелец написал причину отказа."""
+        w = self.reject_wait.pop(message.from_user.id)
+        text = (message.text or "").strip()
+        if not text or text.startswith("/cancel"):
+            await message.answer(f"Ок, фото #{w[0]} не отклоняю — оно ждёт решения.")
+            return
+        if text.startswith("/"):
+            self.reject_wait[message.from_user.id] = w
+            await message.answer("Напиши причину текстом или /cancel.")
+            return
+        res = await self.review(w[0], False, message.from_user.id, text)
+        await self._mark_proof(w, res)
+        await message.answer(f"{esc(res)} (фото #{w[0]})", parse_mode="HTML")
+
+    async def _mark_proof(self, w: tuple | None, res: str) -> None:
+        """Под сообщением с фото на проверке пишем решение и убираем кнопки."""
+        if not w:
+            return
+        _, chat_id, msg_id, photo, text = w
+        try:
+            if photo:
+                await self.bot.edit_message_caption(chat_id=chat_id, message_id=msg_id, parse_mode="HTML",
+                                                    caption=esc(text) + f"\n\n<b>{esc(res)}</b>", reply_markup=None)
+            else:
+                await self.bot.edit_message_text(esc(text) + f"\n\n<b>{esc(res)}</b>", chat_id=chat_id,
+                                                 message_id=msg_id, parse_mode="HTML", reply_markup=None)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def pending_proofs(self) -> list[dict]:
         return await self.db.all("SELECT id FROM proofs WHERE status = 'pending' ORDER BY id")
@@ -902,25 +982,11 @@ class Tasks:
             if not is_owner(cq.from_user.id):
                 await cq.answer("Нет доступа")
                 return
-            _, act, pid = cq.data.split(":")
-            if act == "b":
-                p = await self.db.one("SELECT user_id FROM proofs WHERE id = ?", (int(pid),))
-                await self.review(int(pid), False, cq.from_user.id)
-                if p:
-                    await self.ban(p["user_id"], "фото-доказательство", cq.from_user.id)
-                res = "🚫 Отклонено, пользователь забанен"
-            else:
-                res = await self.review(int(pid), act == "a", cq.from_user.id)
-            try:
-                if getattr(cq.message, "photo", None):
-                    await cq.message.edit_caption(caption=esc(cq.message.caption or "") + f"\n\n<b>{esc(res)}</b>",
-                                                  parse_mode="HTML", reply_markup=None)
-                else:           # несколько фото: кнопки на отдельном сообщении под альбомом
-                    await cq.message.edit_text(esc(cq.message.text or "") + f"\n\n<b>{esc(res)}</b>",
-                                               parse_mode="HTML", reply_markup=None)
-            except Exception:  # noqa: BLE001
-                pass
-            await cq.answer(res)
+            await self.on_review(cq)
+
+        @r.message(private, lambda m: is_owner(m.from_user.id) and m.from_user.id in self.reject_wait)
+        async def reject_reason(message: Message) -> None:
+            await self.on_reject_text(message)
 
         @r.callback_query(F.data.startswith("u:"))
         async def button(cq: CallbackQuery) -> None:

@@ -169,7 +169,8 @@ CREATE TABLE IF NOT EXISTS proofs (
     status      TEXT NOT NULL,           -- pending | approved | rejected
     at          INTEGER NOT NULL,
     reviewed_by INTEGER,
-    reviewed_at INTEGER
+    reviewed_at INTEGER,
+    reason      TEXT                     -- причина отказа (её видит человек)
 );
 CREATE INDEX IF NOT EXISTS proofs_status ON proofs(status, id);
 CREATE TABLE IF NOT EXISTS broadcasts (
@@ -208,7 +209,7 @@ MIGRATIONS = {
     "giveaways": {"items": "TEXT"},
     "giveaway_users": {"item": "TEXT"},
     "tasks": {"descr": "TEXT"},
-    "proofs": {"files": "TEXT"},
+    "proofs": {"files": "TEXT", "reason": "TEXT"},
     "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0",
               "blocked": "INTEGER NOT NULL DEFAULT 0", "banned": "INTEGER NOT NULL DEFAULT 0", "ban_reason": "TEXT",
               "banned_at": "INTEGER"},

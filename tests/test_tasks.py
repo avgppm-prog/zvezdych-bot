@@ -43,6 +43,12 @@ class Bot:
     async def send_photo(self, uid, photo, caption=None, reply_markup=None, **kw):
         self.dms.append((uid, caption, photo, reply_markup))
 
+    async def edit_message_caption(self, chat_id, message_id, caption=None, **kw):
+        self.dms.append(("edit", chat_id, message_id, caption))
+
+    async def edit_message_text(self, text, chat_id=None, message_id=None, **kw):
+        self.dms.append(("edit", chat_id, message_id, text))
+
     async def send_media_group(self, uid, media):
         self.dms.append((uid, "album", [m["media"] for m in media], None, None))
         return [SimpleNamespace(message_id=500 + i) for i in range(len(media))]
@@ -729,3 +735,62 @@ def test_parse_bot_links(admin_mod):
     for bad in ("https://t.me/somechannel", "привет", "https://example.com/x_bot"):
         with pytest.raises(ApiError):
             parse(bad)
+
+
+def test_reject_with_reason(env):
+    owner_msgs = []
+
+    class OwnerMsg:
+        def __init__(self, text=None, caption=None, photo=True):
+            self.text, self.caption = text, caption
+            self.photo = [object()] if photo else None
+            self.chat, self.message_id = SimpleNamespace(id=99), 777
+            self.from_user = SimpleNamespace(id=99)
+
+        async def answer(self, text, **kw):
+            owner_msgs.append((text, kw.get("reply_markup")))
+
+        async def edit_text(self, text, **kw):
+            owner_msgs.append(("edited", text))
+
+        async def edit_caption(self, **kw):
+            owner_msgs.append(("edited", kw["caption"]))
+
+    class OCQ:
+        def __init__(self, data, message):
+            self.data, self.message, self.from_user = data, message, SimpleNamespace(id=99)
+
+        async def answer(self, *a, **k):
+            pass
+
+    async def go():
+        await env.t.load()
+        env.t.owner_ids = lambda: [99]
+        for i in (2, 3):
+            await env.t.touch(user(i))
+        tid = await env.t.add_task("photo", "Отзыв", "", 40, descr="скрин")
+        await env.t.submit_proof(user(2), tid, "AgAC1")
+        await env.t.submit_proof(user(3), tid, "AgAC2")
+        proof_msg = OwnerMsg(caption="📸 Проверка задания #1")
+        await env.t.on_review(OCQ("pr:r:1", proof_msg))                   # «Отклонить» - спрашиваем причину
+        prompt_kb = owner_msgs[-1][1]
+        cancel = OwnerMsg(text="/cancel")
+        await env.t.on_reject_text(cancel)                                 # передумал
+        still = await env.t.proof_state(2, tid)
+        await env.t.on_review(OCQ("pr:r:1", proof_msg))
+        await env.t.on_reject_text(OwnerMsg(text="На скрине не видно твоего ника"))
+        await env.t.on_review(OCQ("pr:r:2", OwnerMsg(caption="📸 #2")))
+        await env.t.on_review(OCQ("pr:rq:2:1", OwnerMsg(text="prompt", photo=False)))    # готовая причина
+        rows = await env.db.all("SELECT id, status, reason FROM proofs ORDER BY id")
+        return prompt_kb, still, rows
+    prompt_kb, still, rows = run(go())
+    labels = [r[0]["text"] for r in prompt_kb["inline_keyboard"]]
+    assert labels == tk.REJECT_REASONS + ["Без причины"] and still == "pending"
+    assert [(r["status"], r["reason"]) for r in rows] == [("rejected", "На скрине не видно твоего ника"),
+                                                          ("rejected", "Не по условию задания")]
+    user_msgs = {m[0]: m[1] for m in env.bot.dms if len(m) == 2 and m[0] in (2, 3)}
+    assert "<b>Причина:</b> На скрине не видно твоего ника" in user_msgs[2]
+    assert "<b>Причина:</b> Не по условию задания" in user_msgs[3]
+    edits = [m for m in env.bot.dms if m[0] == "edit"]
+    assert edits[0][1:3] == (99, 777) and "❌ Отклонено: На скрине не видно твоего ника" in edits[0][3]
+    assert any("не отклоняю" in str(m[0]) for m in owner_msgs)
