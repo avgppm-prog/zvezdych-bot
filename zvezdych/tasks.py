@@ -122,6 +122,8 @@ class Tasks:
         self.wait_proof: dict[int, int] = {}     # кто сейчас присылает фото: user -> task
         self.proof_files: dict[int, list[str]] = {}   # собранные фото: user -> file_id
         self.proof_timer: dict[int, asyncio.Task] = {}
+        self.banned: set[int] = set()            # забаненные владельцем
+        self.ban_told: dict[int, float] = {}     # когда забаненному последний раз ответили (не спамим)
         self.gate_ok: dict[int, float] = {}
         self.gate_seen: dict[int, float] = {}    # когда человеку показали условия (для ботов без проверки)
         self.bot_api = None                      # async f(token, method, params) -> dict; по умолчанию - HTTP      # кто недавно прошёл обязательную подписку (не дёргаем Telegram)
@@ -129,6 +131,49 @@ class Tasks:
 
     async def load(self) -> None:
         self.cfg = {**DEFAULTS, **(await self.db.get_setting(CFG_KEY, {}) or {})}
+        self.banned = {r["user_id"] for r in await self.db.all("SELECT user_id FROM users WHERE banned = 1")}
+
+    # ---------- баны ----------
+
+    def is_banned(self, uid: int | None) -> bool:
+        return uid is not None and uid in self.banned
+
+    async def find_user(self, ref: str) -> dict | None:
+        """Человек по id или @username (среди тех, кого бот знает)."""
+        ref = (ref or "").strip()
+        if re.fullmatch(r"\d{3,20}", ref):
+            row = await self.db.one("SELECT * FROM users WHERE user_id = ?", (int(ref),))
+            return row or {"user_id": int(ref), "username": None, "name": None}
+        name = ref.lstrip("@").removeprefix("https://t.me/").lower()
+        return await self.db.one("SELECT * FROM users WHERE lower(username) = ?", (name,))
+
+    async def ban(self, uid: int, reason: str | None, by: int | None = None) -> None:
+        """Бан: бот, задания, магазин, розыгрыши, раздачи, чат-дроп и рассылки - без него. Баланс сохраняется."""
+        if uid in set(self.owner_ids()):
+            raise ApiError("invalid", "Владельца забанить нельзя")
+        await self.db.run("INSERT OR IGNORE INTO users(user_id, created_at) VALUES (?, ?)", (uid, int(time.time())))
+        await self.db.run("UPDATE users SET banned = 1, ban_reason = ?, banned_at = ? WHERE user_id = ?",
+                          ((reason or "")[:200] or None, int(time.time()), uid))
+        await self.db.run("UPDATE proofs SET status = 'rejected', reviewed_by = ?, reviewed_at = ? WHERE user_id = ? "
+                          "AND status = 'pending'", (by, int(time.time()), uid))
+        self.banned.add(uid)
+        self.drop_proof(uid)
+        log.info("ban %s by %s: %s", uid, by, reason)
+
+    async def unban(self, uid: int) -> bool:
+        cur = await self.db.run("UPDATE users SET banned = 0 WHERE user_id = ? AND banned = 1", (uid,))
+        self.banned.discard(uid)
+        return bool(cur.rowcount)
+
+    async def banned_list(self, limit: int = 30) -> list[dict]:
+        return await self.db.all("SELECT * FROM users WHERE banned = 1 ORDER BY banned_at DESC LIMIT ?", (limit,))
+
+    async def tell_banned(self, uid: int, answer) -> None:
+        """Ответ забаненному - не чаще раза в час, чтобы не спамить."""
+        if time.time() - self.ban_told.get(uid, 0) < 3600:
+            return
+        self.ban_told[uid] = time.time()
+        await answer("⛔ Доступ к боту для тебя закрыт.")
 
     async def save_cfg(self, **kw) -> None:
         self.cfg.update(kw)
@@ -307,7 +352,9 @@ class Tasks:
         return f"✅ Задание выполнено! +{pts(t['reward'])}"
 
     async def _complete(self, uid: int, t: dict, now: float | None = None) -> bool:
-        """Засчитать задание: отметка, баллы, награда пригласившему. False - уже было засчитано."""
+        """Засчитать задание: отметка, баллы, награда пригласившему. False - уже было засчитано (или бан)."""
+        if self.is_banned(uid):
+            return False
         ref_pending = None
         async with self.db.tx() as tx:
             cur = await tx.run("INSERT OR IGNORE INTO task_done(task_id, user_id, at) VALUES (?, ?, ?)",
@@ -362,7 +409,8 @@ class Tasks:
         caption = (f"📸 <b>Проверка задания</b> #{pid}\n\n«{esc(p['title'])}» · +{pts(p['reward'])}\n"
                    f"От: {who} (id <code>{p['user_id']}</code>)" + (f"\nФото: {len(files)}" if len(files) > 1 else ""))
         kb = self._kb([[{"text": "✅ Принять", "callback_data": f"pr:a:{pid}"},
-                        {"text": "❌ Отклонить", "callback_data": f"pr:r:{pid}"}]])
+                        {"text": "❌ Отклонить", "callback_data": f"pr:r:{pid}"}],
+                       [{"text": "🚫 Отклонить и забанить", "callback_data": f"pr:b:{pid}"}]])
         for uid in to or list(self.owner_ids()):
             try:
                 if len(files) == 1:
@@ -433,7 +481,7 @@ class Tasks:
         if not u or u["ref_paid"] != 2 or not u["ref_by"]:
             return
         prof = None
-        if needs_profile(self.cfg):
+        if needs_profile(self.cfg) and not (self.is_banned(friend_id) or self.is_banned(u["ref_by"])):
             try:
                 prof = await gifter.profile(friend_id, u["username"], u["name"], chat=self.chat_id())
             except SendError as e:
@@ -442,6 +490,8 @@ class Tasks:
                     return          # попробуем позже (фоновая проверка раз в 10 минут)
                 log.info("ref profile %s: %s", friend_id, e.text)
         reward, why = ref_reward_for(self.cfg, prof)
+        if self.is_banned(friend_id) or self.is_banned(u["ref_by"]):
+            reward, why = 0, "участник заблокирован"
         async with self.db.tx() as tx:
             cur = await tx.run("UPDATE users SET ref_paid = 1, ref_reward = ?, ref_note = ? WHERE user_id = ? "
                                "AND ref_paid = 2", (reward, why or None, friend_id))
@@ -796,6 +846,9 @@ class Tasks:
 
     async def send_home(self, message, user=None) -> None:
         user = user or message.from_user
+        if self.is_banned(user.id):
+            await self.tell_banned(user.id, message.answer)
+            return
         missing = await self.gate_missing(user.id)
         text, kb = self.gate_screen(missing, user.id) if missing else await self.screen_home(user)
         await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
@@ -807,6 +860,14 @@ class Tasks:
 
         r = Router(name="tasks")
         private = F.chat.type == "private"
+
+        @r.message(private, lambda m: self.is_banned(getattr(m.from_user, "id", None)))
+        async def banned(message: Message) -> None:
+            await self.tell_banned(message.from_user.id, message.answer)
+
+        @r.callback_query(lambda cq: self.is_banned(cq.from_user.id) and not is_owner(cq.from_user.id))
+        async def banned_button(cq: CallbackQuery) -> None:
+            await cq.answer("⛔ Доступ к боту для тебя закрыт.", show_alert=True)
 
         @r.message(CommandStart(), private, lambda m: not is_owner(m.from_user.id) or
                    bool(re.match(r"^/start\s+r\d+", m.text or "")))
@@ -842,7 +903,14 @@ class Tasks:
                 await cq.answer("Нет доступа")
                 return
             _, act, pid = cq.data.split(":")
-            res = await self.review(int(pid), act == "a", cq.from_user.id)
+            if act == "b":
+                p = await self.db.one("SELECT user_id FROM proofs WHERE id = ?", (int(pid),))
+                await self.review(int(pid), False, cq.from_user.id)
+                if p:
+                    await self.ban(p["user_id"], "фото-доказательство", cq.from_user.id)
+                res = "🚫 Отклонено, пользователь забанен"
+            else:
+                res = await self.review(int(pid), act == "a", cq.from_user.id)
             try:
                 if getattr(cq.message, "photo", None):
                     await cq.message.edit_caption(caption=esc(cq.message.caption or "") + f"\n\n<b>{esc(res)}</b>",

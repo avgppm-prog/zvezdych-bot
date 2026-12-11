@@ -70,6 +70,7 @@ class Giveaways:
         self.stop_flags: dict[int, asyncio.Event] = {}
         self.run_lock = asyncio.Lock()           # раздачи идут по очереди, одна за другой
         self.hooks = []                          # async f(giveaway_id) - после окончания (итоги розыгрыша)
+        self.is_banned = lambda uid: False       # забаненным не раздаём
 
     async def load(self) -> None:
         """После перезапуска: «отправляется» - неизвестно, ушёл ли подарок (не повторяем); идущие - продолжаем."""
@@ -94,7 +95,7 @@ class Giveaways:
         if not 1 <= target <= MAX_TARGET:
             raise ApiError("invalid", f"Сколько человек наградить - от 1 до {MAX_TARGET}")
         done = await self.received(d["key"])
-        users = [u for u in d["users"] if u["user_id"] not in done]
+        users = [u for u in d["users"] if u["user_id"] not in done and not self.is_banned(u["user_id"])]
         if d.get("photo_only"):
             # только те, у кого в комментарии есть фото; «первые» - по первому комментарию с фото,
             # подарок ищем через этот комментарий

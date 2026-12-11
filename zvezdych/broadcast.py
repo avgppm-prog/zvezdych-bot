@@ -36,7 +36,7 @@ class Broadcasts:
 
     async def audience(self, kind: str, now: float | None = None) -> list[int]:
         week = int((time.time() if now is None else now) - 7 * 86400)
-        base = "SELECT user_id FROM users WHERE COALESCE(blocked, 0) = 0"
+        base = "SELECT user_id FROM users WHERE COALESCE(blocked, 0) = 0 AND COALESCE(banned, 0) = 0"
         if kind == "active":
             rows = await self.db.all(
                 base + " AND (user_id IN (SELECT user_id FROM task_done WHERE at >= ?) OR user_id IN "

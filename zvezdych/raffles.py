@@ -158,6 +158,7 @@ class Raffles:
         self.username: str | None = None         # @username бота: кнопка ведёт в бота через /start rf<id>
         self.after_join = None                   # async f(message, user) - что показать после участия (меню заданий)
         self.bot_api = None                      # подмена Bot API ботов-партнёров в тестах
+        self.is_banned = lambda uid: False       # забаненные не участвуют и выбывают на итогах
         self.seen: dict[tuple[int, int], float] = {}   # (розыгрыш, человек) -> когда показали условия
         self.drawing: set[int] = set()
         giveaways.hooks.append(self.on_delivered)
@@ -344,6 +345,8 @@ class Raffles:
             return "Этот розыгрыш уже завершён"
         if getattr(user, "is_bot", False):
             return "Боты не участвуют"
+        if self.is_banned(user.id):
+            return "⛔ Ты не можешь участвовать в розыгрышах"
         if await self.db.one("SELECT 1 FROM raffle_members WHERE raffle_id = ? AND user_id = ?", (rid, user.id)):
             return "✅ Ты уже участвуешь. Удачи!"
         missing = await self.subscribed(r, user.id)
@@ -404,8 +407,10 @@ class Raffles:
             while left and len(picked) < need:
                 i = left.pop(pick_index(r["seed"], lh, k, len(left)))
                 m = members[i]
-                ok = not (has_subs and await self.subscribed(r, m["user_id"]))
-                picks.append({"k": k, "n": i + 1, "user_id": m["user_id"], "ok": ok})
+                banned = self.is_banned(m["user_id"])
+                ok = not banned and not (has_subs and await self.subscribed(r, m["user_id"]))
+                picks.append({"k": k, "n": i + 1, "user_id": m["user_id"], "ok": ok,
+                              **({"why": "ban"} if banned else {})})
                 if ok:
                     picked.append({"user_id": m["user_id"], "username": m["username"], "name": m["name"],
                                    "msg_id": None})
@@ -554,7 +559,8 @@ class Raffles:
         for st in log_.get("picks", []):
             uid = st["user_id"]
             if not st["ok"]:
-                res = "не подписан на каналы — выбыл"
+                res = "заблокирован организатором — выбыл" if st.get("why") == "ban" else \
+                    "не выполнил условия участия — выбыл"
             elif uid in got:
                 res = "🏆 победитель" if r["prize_kind"] == "custom" else "🏆 получил приз"
             elif uid in status and status[uid]["status"] == "failed":
@@ -682,7 +688,8 @@ class Raffles:
     async def join_text(self, rid: int, user) -> tuple[str, object]:
         """Ответ в личке на /start rf<id>: (текст, кнопки или None)."""
         r = await self.get(rid)
-        if r and r["status"] == "active" and not getattr(user, "is_bot", False) and not await self.db.one(
+        if r and r["status"] == "active" and not getattr(user, "is_bot", False) and not self.is_banned(user.id) \
+                and not await self.db.one(
                 "SELECT 1 FROM raffle_members WHERE raffle_id = ? AND user_id = ?", (rid, user.id)):
             missing = await self.subscribed(r, user.id)
             if missing:

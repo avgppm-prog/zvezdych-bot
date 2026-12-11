@@ -170,6 +170,7 @@ class Admin:
             [b("🔴 Выключить" if c["enabled"] else "🟢 Включить", "t:enabled:m")],
             [b("🎲 Розыгрыши", "rf"), b("📋 Задания и баллы", "tk")],
             [b("📈 Пользователи и рефералы", "st"), b("📣 Рассылка", "bc")],
+            [b("🚫 Баны", "ban")],
             [b("🎉 Раздача по комментариям", "ga")],
             [b("🎁 Призы", "pz"), b("⚙️ Лимиты", "lim")],
             [b("📝 Пост в чат", "post"), b("🧾 История", "hist")],
@@ -1453,6 +1454,53 @@ class Admin:
         self.wait.pop(uid, None)
         return await self.screen_bc_draft(uid)
 
+    # ---------- баны ----------
+
+    async def screen_bans(self):
+        rows_db = await self.t.banned_list()
+        lines = ["🚫 <b>Баны</b>", "",
+                 "Забаненный не может пользоваться ботом (меню, задания, магазин), не участвует в розыгрышах (и выбывает "
+                 "из идущих на итогах), раздачах по комментариям и чат-дропе, не получает рассылки; за его приглашение "
+                 "баллы не начисляются. Баланс сохраняется — после разбана всё вернётся.", ""]
+        rows = []
+        for u in rows_db:
+            who_ = "@" + esc(u["username"]) if u.get("username") else esc(u.get("name") or "")
+            lines.append(f"• {who_} id <code>{u['user_id']}</code> · {when(u['banned_at'])}"
+                         + (f" · {esc(u['ban_reason'])}" if u.get("ban_reason") else ""))
+            rows.append([b(f"✅ Разбанить {('@' + u['username']) if u.get('username') else u['user_id']}",
+                           f"ban:un:{u['user_id']}")])
+        if not rows_db:
+            lines.append("Забаненных нет.")
+        rows += [[b("➕ Забанить", "ban:add")], [b("← Назад", "m")]]
+        return "\n".join(lines), kb(rows)
+
+    async def on_ban_button(self, cq: CallbackQuery, data: str):
+        uid = cq.from_user.id
+        if data == "ban:add":
+            self.wait[uid] = ("ban_add",)
+            await cq.message.answer("Кого забанить? Пришли id или @username и, если хочешь, причину через пробел, "
+                                    "например <code>123456789 накрутка рефералов</code>. /cancel — отмена.",
+                                    parse_mode="HTML")
+            return None
+        if data.startswith("ban:un:"):
+            ok = await self.t.unban(int(data[7:]))
+            await cq.answer("✅ Разбанен" if ok else "Уже не в бане")
+        return await self.screen_bans()
+
+    async def on_ban_input(self, message: Message, kind: str):
+        uid = message.from_user.id
+        raw = (message.text or "").strip()
+        ref, _, reason = raw.partition(" ")
+        u = await self.t.find_user(ref)
+        if not u:
+            raise ApiError("invalid", "Не нашёл такого человека. По @username можно забанить только тех, кто "
+                                      "запускал бота — иначе пришли id")
+        await self.t.ban(u["user_id"], reason.strip() or None, uid)
+        self.wait.pop(uid, None)
+        name = "@" + esc(u["username"]) if u.get("username") else f"id {u['user_id']}"
+        await message.answer(f"🚫 {name} забанен.", parse_mode="HTML")
+        return await self.screen_bans()
+
     # ---------- статистика ----------
 
     async def screen_stats(self, period: str = "all"):
@@ -1502,6 +1550,15 @@ class Admin:
         data = cq.data or ""
         uid = cq.from_user.id
         note = None
+        if data == "ban" or data.startswith("ban:"):
+            screen = await self.on_ban_button(cq, data)
+            if screen is not None:
+                await self.show(cq, screen)
+            try:
+                await cq.answer()
+            except Exception:  # noqa: BLE001
+                pass
+            return
         if data == "st" or data.startswith("st:"):
             await self.show(cq, await self.screen_stats(data[3:] or "all"))
             await cq.answer()
@@ -1627,9 +1684,9 @@ class Admin:
         if not what:
             return
         try:
-            if what[0].startswith(("rf_", "tk_", "bc_")):
-                screen = await {"rf": self.on_rf_input, "tk": self.on_tk_input,
-                                "bc": self.on_bc_input}[what[0][:2]](message, what[0])
+            if what[0].startswith(("rf_", "tk_", "bc_", "ban_")):
+                screen = await {"rf": self.on_rf_input, "tk": self.on_tk_input, "bc": self.on_bc_input,
+                                "ba": self.on_ban_input}[what[0][:2]](message, what[0])
                 if screen:
                     await message.answer(screen[0], reply_markup=screen[1], parse_mode="HTML",
                                          disable_web_page_preview=True)

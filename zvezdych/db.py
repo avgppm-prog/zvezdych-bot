@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS users (
     ref_note   TEXT,                         -- почему столько / почему не засчитан
     ref_tries  INTEGER NOT NULL DEFAULT 0,   -- попыток проверить профиль
     blocked    INTEGER NOT NULL DEFAULT 0,   -- заблокировал бота (рассылки пропускают)
+    banned     INTEGER NOT NULL DEFAULT 0,   -- забанен владельцем: ни бота, ни розыгрышей, ни раздач
+    ban_reason TEXT,
+    banned_at  INTEGER,
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -207,7 +210,8 @@ MIGRATIONS = {
     "tasks": {"descr": "TEXT"},
     "proofs": {"files": "TEXT"},
     "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0",
-              "blocked": "INTEGER NOT NULL DEFAULT 0"},
+              "blocked": "INTEGER NOT NULL DEFAULT 0", "banned": "INTEGER NOT NULL DEFAULT 0", "ban_reason": "TEXT",
+              "banned_at": "INTEGER"},
     "raffles": {"prize_kind": "TEXT NOT NULL DEFAULT 'gift'", "items": "TEXT", "seed": "TEXT", "commit_hash": "TEXT",
                 "check_url": "TEXT", "draw_log": "TEXT"},
 }

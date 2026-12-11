@@ -51,7 +51,7 @@ class Admins:
         return user_id in self.ids
 
 
-def group_router(drops: ChatDrops, bot: Bot) -> Router:
+def group_router(drops: ChatDrops, bot: Bot, is_banned=lambda uid: False) -> Router:
     r = Router(name="group")
     admins = Admins(bot)
     groups = F.chat.type.in_({"group", "supergroup"})
@@ -86,6 +86,8 @@ def group_router(drops: ChatDrops, bot: Bot) -> Router:
         if message.chat.id != drops._chat_id():
             return
         u = message.from_user
+        if u and is_banned(u.id):                        # забаненный не участвует в чат-дропе
+            return
         admin = bool(u) and await admins.has(message.chat.id, u.id)
         await drops.on_message(message, admin=admin)
 
@@ -128,6 +130,7 @@ async def main() -> None:
     tasks.username = bot_username
     tasks.owner_ids = lambda: config.OWNER_IDS
     await tasks.load()
+    giveaways.is_banned = raffles.is_banned = tasks.is_banned
 
     async def after_join(message: Message, user) -> None:   # после участия в розыгрыше - меню заданий
         await tasks.touch(user)
@@ -146,7 +149,7 @@ async def main() -> None:
     dp.include_router(raffles.router())                  # /start rf<id> - участие в розыгрыше, для всех
     dp.include_router(tasks.router(lambda uid: uid in config.OWNER_IDS))   # /start, задания, обмен - для всех
     dp.include_router(Admin(drops, giveaways, lambda: config.OWNER_IDS, raffles, tasks, broadcasts).router())
-    dp.include_router(group_router(drops, bot))
+    dp.include_router(group_router(drops, bot, tasks.is_banned))
 
     sender = asyncio.create_task(drops.run())
     await giveaways.load()                              # незаконченные раздачи продолжаются
