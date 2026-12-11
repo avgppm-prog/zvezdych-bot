@@ -213,7 +213,8 @@ CREATE TABLE IF NOT EXISTS posts (
     status        TEXT NOT NULL,         -- scheduled | posting | posted | failed | cancelled
     posted_id     INTEGER,
     posted_at     INTEGER,
-    error         TEXT
+    error         TEXT,
+    kind          TEXT                   -- text | photo | video | animation | other: что можно менять
 );
 CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS giveaway_users_pos ON giveaway_users(giveaway_id, status, pos);
@@ -226,6 +227,7 @@ MIGRATIONS = {
     "giveaway_users": {"item": "TEXT"},
     "tasks": {"descr": "TEXT"},
     "proofs": {"files": "TEXT", "reason": "TEXT"},
+    "posts": {"kind": "TEXT"},
     "users": {"ref_reward": "INTEGER", "ref_note": "TEXT", "ref_tries": "INTEGER NOT NULL DEFAULT 0",
               "blocked": "INTEGER NOT NULL DEFAULT 0", "banned": "INTEGER NOT NULL DEFAULT 0", "ban_reason": "TEXT",
               "banned_at": "INTEGER"},

@@ -1471,9 +1471,11 @@ class Admin:
             line = f"{icons.get(p['status'], '')} #{p['id']} · {esc(p['chat_title'] or p['chat_id'])}"
             if p["status"] == "scheduled":
                 line += f" · {esc(rf.when_text(p['publish_at']))}"
-                rows.append([b(f"✖️ Отменить #{p['id']}", f"pc:cancel:{p['id']}")])
+                rows.append([b(f"✏️ Изменить #{p['id']}", f"pc:e:{p['id']}"),
+                             b(f"✖️ Отменить #{p['id']}", f"pc:cancel:{p['id']}")])
             elif p["status"] == "posted":
                 line += f" · {when(p['posted_at'])}" + (f' · <a href="{esc(link)}">пост</a>' if link else "")
+                rows.append([b(f"✏️ Изменить #{p['id']}", f"pc:e:{p['id']}")])
             elif p.get("error"):
                 line += f" · {esc(p['error'])}"
             lines.append(line)
@@ -1496,11 +1498,42 @@ class Admin:
                 [b("⏰ Запланировать" if d.get("publish_at") else "✅ Опубликовать", "pc:go"), b("✖️ Отмена", "pc:x")]]
         return text, kb(rows)
 
+    async def screen_pc_edit(self, pid: int):
+        p = await self.ps.get(pid)
+        if not p or p["status"] not in ("posted", "scheduled"):
+            return await self.screen_pc()
+        link = self.ps.link(p)
+        kind = p.get("kind") or "other"
+        what = {"text": "текстовый", "photo": "с фото", "video": "с видео", "animation": "с GIF"}.get(kind, "")
+        text = (f"✏️ <b>Пост #{pid}</b> {what} · {esc(p['chat_title'] or p['chat_id'])}"
+                + (f' · <a href="{esc(link)}">открыть</a>' if link else f" · выйдет {esc(rf.when_text(p['publish_at']))}")
+                + f"\n\nКнопки:\n{esc(ps.buttons_text(json.loads(p['buttons'] or '[]')))}")
+        content = "📝 Текст" if kind == "text" else "📝 Подпись / медиа" if p["status"] == "posted" else "📝 Содержимое"
+        rows = [[b(content, f"pc:et:{pid}"), b("🔘 Кнопки", f"pc:eb:{pid}")], [b("← Назад", "pc")]]
+        return text, kb(rows)
+
     async def on_pc_button(self, cq: CallbackQuery, data: str):
         uid = cq.from_user.id
         d = self.pdrafts.get(uid)
         if data == "pc":
             return await self.screen_pc()
+        if data.startswith("pc:e:"):
+            return await self.screen_pc_edit(int(data[5:]))
+        if data.startswith("pc:et:"):
+            pid = int(data[6:])
+            p = await self.ps.get(pid)
+            self.wait[uid] = ("pc_etext", pid)
+            hint = ("Пришли новый текст поста (форматирование и премиум-эмодзи сохранятся)."
+                    if (p or {}).get("kind") == "text" or (p or {}).get("status") == "scheduled" else
+                    "Пришли новую подпись текстом — или новое фото/видео с подписью, чтобы заменить и медиа.")
+            await cq.message.answer(hint + " /cancel — отмена.")
+            return None
+        if data.startswith("pc:eb:"):
+            pid = int(data[6:])
+            self.wait[uid] = ("pc_ebtn", pid)
+            await cq.message.answer("Новые кнопки — по строке на ряд, «Текст | ссылка», в одном ряду через «&&». "
+                                    "«-» — убрать все кнопки. /cancel — отмена.")
+            return None
         if data.startswith("pc:cancel:"):
             ok = await self.ps.cancel(int(data[10:]))
             await cq.answer("Отменено" if ok else "Уже не запланирован")
@@ -1573,10 +1606,21 @@ class Admin:
     async def on_pc_input(self, message: Message, kind: str):
         uid = message.from_user.id
         raw = (message.text or "").strip()
+        if kind in ("pc_etext", "pc_ebtn"):
+            pid = self.wait[uid][1]
+            if kind == "pc_ebtn":
+                await self.ps.edit_buttons(pid, ps.parse_buttons(message.text or ""))
+                await message.answer("✅ Кнопки обновлены")
+            else:
+                what = await self.ps.edit_content(pid, message)
+                await message.answer(f"✅ Изменено: {what}")
+            self.wait.pop(uid, None)
+            return await self.screen_pc_edit(pid)
         if kind == "pc_msg":
             known = await self.ps.channels()
             self.pdrafts[uid] = {"from_chat": message.chat.id, "message_id": message.message_id,
-                                 "chat": known[0] if known else None, "buttons": [], "publish_at": None}
+                                 "chat": known[0] if known else None, "buttons": [], "publish_at": None,
+                                 "kind": ps.kind_of(message)}
         else:
             d = self.pdrafts.get(uid)
             if d is None:
